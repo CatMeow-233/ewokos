@@ -1,6 +1,6 @@
 [submodule "projects"]
 	path = projects
-	url = https://github.com/MisaZhu/ewokos.projects.git
+	url = https://github.com/CatMeow-233/ewokos.projects.git
 [submodule "hardwares"]
 	path = hardwares
 	url = https://github.com/MisaZhu/ewokos.hardwares.git
