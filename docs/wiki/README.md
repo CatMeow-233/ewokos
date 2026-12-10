@@ -129,6 +129,7 @@ runs LLM inference on a phone-class GPU.
 | Chapter | Contents |
 |------|------|
 | [99 Glossary: A Quick Terminology Reference](99-glossary.md) | Every abbreviation and term: full English name, meaning, first-appearance chapter |
+| [KUDA on a Linux Host: Offline Gate and Experimental Tier](kuda-host-experimental.md) | Route B1 to the RTX 5090 (tested against a mock driver only); the six-step offline gate `check_host.sh`; the additive experimental tier (`ops_x`, RMSNorm folding, chunked cross-entropy, tail-bucket KL); what to do after merging upstream |
 
 ## Hardware Requirements
 

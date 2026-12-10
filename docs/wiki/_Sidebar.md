@@ -42,3 +42,4 @@ Part 6: GPU & Compute / 第 6 部分：GPU 与计算
 
 Appendix / 附录
 * 99. [Glossary](99-glossary) · [术语表·专业名词速查](99-glossary.zh)
+* [KUDA on a Linux Host](kuda-host-experimental) · [Linux 主机上的 KUDA](kuda-host-experimental.zh)

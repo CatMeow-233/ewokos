@@ -1,0 +1,159 @@
+# 附录：Linux 主机上的 KUDA——离线检查与实验层
+
+> 语言: [English](kuda-host-experimental.md) | **中文**
+>
+> 目标：了解 `projects/` 这个分支（fork）在普通 Linux PC 上围绕 KUDA 与
+> llm 引擎加了什么：RTX 5090 路线（路线 B1）以及它测试到什么程度、一条命令
+> 跑完的离线检查 `check_host.sh`、让新训练算法与核心（kernel）放在稳定代码
+> 旁边的实验层，以及合并上游之后要做的事。本页只是总览，细节在文末链接的
+> `projects/` 文档里。
+>
+> 请先读 [28 KUDA](28-kuda.zh.md) 了解 `ku*` API 本身。
+> 术语汇总见[术语表](99-glossary.zh.md)。
+
+**KUDA**（`projects/kuda`）是自研的库 **libkuda**：一层 CUDA driver API 形态的
+计算层，`ku*` 函数仿照 NVIDIA 的 `cu*` driver API，并内置 CPU 模拟器，没有 GPU
+也能运行（见 [`kuda/README.md`](../../projects/kuda/README.md) 与
+[28 KUDA](28-kuda.zh.md)）。**llm 引擎**（`projects/llm`）是 GGUF 推理栈
+（命令行 `llm`、HTTP 服务 `llm_server`），全部计算都经 KUDA 发出（见
+[`llm/README.md`](../../projects/llm/README.md)）。分支新增的都是主机端的部分；
+它唯一改动的上游文件是 `llm/libs/engine/src/llm.c`（主机构建开关，加上两处照搬上游的修正），
+列在 `README_5090.md` 里。
+
+本页的所有内容只在一台没有 GPU 的 x86-64 Linux 主机上检查过（gcc 13、clang 18）。
+第 1 节的上机命令在那里只对假驱动和假的 `nvcc` 运行过。
+**没有任何东西在 GPU 上运行过，也没有在 RTX 5090 上验证过。**
+
+---
+
+## 1. RTX 5090 路线（路线 B1）
+
+在装了 NVIDIA 官方驱动的 Linux PC 上，同一套 libkuda API **在链接时**由真正的
+CUDA driver API 实现：构建时用 `kuda/backends/cuda_driver_b1/`（`kuda_cuda.c` +
+`cuda_bridge.c`）取代 libkuda，再链接官方的 `libcuda`。不经过 EwokOS，也不需要
+自己写显卡驱动。转接层实现了 `llm`、`llm_server` 与实验层用到的 21 个 `ku*`
+函数（`kuda.h` 声明了 46 个）；调用其他 `ku*` 函数会在链接时报错，而不是悄悄出错。
+
+| 步骤 | 命令（在 `projects/` 下执行） | 产物 |
+|---|---|---|
+| 为 sm_120 编译核心 | `sh kuda/scripts/build_cubins_sm120.sh` | `kuda/cubin/sm_120/ops.cubin`，实验模块 `llm/build/cubin_sm_120/ops_x.cubin` |
+| 构建稳定版程序 | `sh llm/scripts/build_linux_5090.sh` | `llm/build/linux_5090/{llm,llm_server}` |
+
+**现状：** 代码已写完，只在主机上对**假驱动**
+（`kuda/backends/cuda_driver_b1/tests/mock_cuda/`）和假的 `nvcc` 测试过。
+没有用真正的 `nvcc` 编译过任何核心，树里没有任何 sm_120 的 cubin，也还没有在
+显卡上运行过。上机顺序、退出码与第一次上机的检查清单见
+[`README_5090.md`](../../projects/kuda/backends/cuda_driver_b1/README_5090.md)。
+
+## 2. 离线检查：`check_host.sh`
+
+`llm/scripts/check_host.sh` 一次跑完全部离线检查，不需要 GPU，也不需要
+CUDA Toolkit。它依序执行六个步骤：
+
+| 步骤 | 检查什么 | 脚本 |
+|---|---|---|
+| `b1` | 路线 B1 转接层对假驱动的自检（有 `system/` 时 46 项，没有时 41 项） | `kuda/backends/cuda_driver_b1/tests/run_selfcheck.sh` |
+| `selftest` | 稳定版引擎在 CPU 模拟器上的 `llm --selftest`，与记录下来的基准比对 | `llm/scripts/host/selftest_sim.sh` |
+| `simimg` | 让模拟器能载入 cubin/fatbin 核心映像的主机端载入层 | `kuda/backends/sim_host/tests/run.sh` |
+| `api` | API 锁：稳定头文件 `kuda.h`、`kuda_sim.h`、`llm.h`、`gguf.h`、`tok.h` 只能新增 | `llm/scripts/host/api_lock.sh` |
+| `x` | 实验层的全部测试 | `llm/experimental/tests/run.sh` |
+| `abi` | 实验核心的参数布局（clang 生成的 PTX 对照模拟器的描述表） | `kuda/experimental/ops/tests/abi_check.sh` |
+
+在**主仓库根目录**执行。脚本自己找到所在的树；主仓库的 `system/` 目录默认在
+`projects/` 旁边找（在别处时设 `EWOKOS_SYS=<主仓库>/system`）：
+
+```sh
+sh projects/llm/scripts/check_host.sh
+sh projects/llm/scripts/check_host.sh --cc clang
+```
+
+完整跑一次大约 100 秒。日志在 `projects/llm/build/check_host/`
+（用 `CHECK_HOST_OUT=<目录>` 改）。最后一行必须是 `結果：全部通過`、退出码 0；
+退出码 1 表示有步骤失败，2 表示用法错误。没有 `system/` 目录时，`selftest`
+步骤和 `b1` 的部分小项列为“略过”（不算失败）；这时最后一行是
+`結果：通過（1 項略過；1 項部分略過：b1）`、退出码 0，而略过的检查等于没有检查。
+在当前的树上，两种编译器都是 `結果：全部通過`，按上面那样从主仓库根目录执行也一样。选项（`--only`、`--skip`、`--list` 等）、状态与
+最后一行的各种形式见
+[`llm/scripts/README.md`](../../projects/llm/scripts/README.md)。
+
+每次向 `projects/` 提交之前，用 gcc 和 clang 各跑一次。
+
+## 3. 实验层
+
+规则是**只新增**：新算法与新核心以新文件的形式放在分支自有的目录
+（`llm/experimental/`、`kuda/experimental/`），与稳定代码并列，绝不修改它。
+稳定头文件、稳定核心映像 `ops.cubin`、现有程序与上游的文件保持原样；稳定版的
+构建不编译任何实验文件。离线检查机械地守住这一点：`api` 锁住头文件，`selftest`
+把稳定引擎与基准比对，`b1` 检查所有使用方只调用转接层提供的 21 个 `ku*` 函数。
+实验层有自己带版本号的头文件、自己的工具 `llm_x`、自己的测试，以及自己的核心
+模块 **`ops_x`**：8 个核心，每个是一个 `kuda/experimental/ops/x_<名称>.cu`。
+模拟器执行它们的 C 对应版本（同一份 `.cu` 当作 C 编译）；在显卡上 `ops_x.cubin` 与 `ops.cubin` 分开载入。这些核心是
+参考级的：正确、简单、没有调优。
+
+三个算法（代码在 `llm/experimental/speed/`）：
+
+- **RMSNorm 权重折叠。** 线性层读取 RMSNorm 的输出时，可以把 norm 的权重 g
+  乘进该层（W[r][j] *= g[j]）并把 g 设为 1.0，模型在数学上不变。`llm_x fold`
+  按这个方法改写 F32 的 GGUF 文件（llama、mistral、qwen2、qwen3、phi3；gemma
+  系列一律拒绝）。测试断言：每个折叠后的权重逐位等于正确舍入的 f32 乘积
+  W[r][j]·g[j]，折叠后的 norm 权重是 1.0，文件的其他字节都不变；折叠后模型的
+  logits 与原模型的差，经引擎的 double 参考不超过 1e-6，经模拟设备不超过 1e-5
+  （都以 max|Δz|/max|z| 计）。在这个引擎里折叠后 norm 核心照样执行，
+  所以不预期解码变快；也没有测过速度。
+- **分块交叉熵（在线 log-sum-exp）。** 损失和它的梯度沿词表一块一块计算；
+  log-sum-exp 随每一块到来累加，所以完整的 N×V logits 矩阵从不存在。设备上唯一的
+  logits 缓冲区是 N·min(C,V) 个 float，而不是 N·V。测试里，double 精度下分块结果
+  与不分块结果的差在 1e-13 以内。
+- **Top-K 加尾桶的 KL 蒸馏损失。** 老师每个位置给出 K 个 token 的 logits 和整行的
+  对数归一化常数；其余 token 合成一个尾桶。损失是老师和学生都粗化成这 K+1 个结果
+  之后的精确 KL 散度。它是全词表 KL 的**下界**，只有两个分布在尾桶内部的形状相同时
+  才相等；它不是全词表 KL。
+
+所有结果都来自 CPU 模拟器；设备路径是 f32。显卡上的速度、显存与每秒 token 数，
+在项目文档里仍标为“待 RTX 5090 實測”（待在 RTX 5090 上实测）。
+
+**贡献者从哪里开始：** 先读
+[`llm/experimental/README.md`](../../projects/llm/experimental/README.md)
+（其中有把算法加成模块目录 `llm/experimental/<名称>/` 的检查清单）和
+[`DESIGN.md`](../../projects/llm/experimental/DESIGN.md) 里的规则 C1–C7。
+要加新核心时照 [`kuda/experimental/README.md`](../../projects/kuda/experimental/README.md)
+做，并运行 `sh kuda/experimental/ops/tests/abi_check.sh`。最后跑离线检查。
+
+## 4. 合并上游之后
+
+分支会定期合并上游 `ewokos.projects`。简要步骤：
+
+1. 先开始主仓库的合并（上游分支 `master`），让 `system/` 变成合并后的内容；唯一的
+   冲突是子模块指针 `projects`，先不解决。然后在 `projects/` 里合并上游 `main`，
+   在合并后的树上跑离线检查。
+2. 上游有意改动的地方会让某些步骤变红，要手动处理：新的稳定核心文件要在
+   `kuda/scripts/kernels.manifest` **以及** `kuda/scripts/build_cubins_sm120.sh`
+   里的备用清单中分类（`b1` 的第 [7] 项比对两者）；新的稳定 API 项用
+   `api_lock.sh --update` 记录；自我测试结果变了，先用 `selftest_sim.sh --tree <目录>`
+   在干净的上游树上对照，确认原因在上游之后，用 `selftest_sim.sh --update`
+   记录（审查过的提前中止用 `--update --accept-abort`）。
+3. 用 gcc 和 clang 再跑一次。最后一行是
+   `結果：通過（1 項用了已接受的例外：selftest）` 时，表示只是靠基准里记录的、
+   审查过的例外才通过。
+4. 在 `projects/` 里提交，再回到主仓库，把 `projects` 子模块指向这个提交，完成合并
+   （`git add projects`、`git commit`）。
+
+完整流程见 [`llm/scripts/README.md`](../../projects/llm/scripts/README.md)。
+
+## 5. 细节在哪里
+
+| 文档 | 用途 |
+|---|---|
+| [`CLAUDE.md`](../../projects/CLAUDE.md) | 给下一位维护者的简介：归属划分、规则、每次提交前的检查 |
+| [`llm/experimental/README.md`](../../projects/llm/experimental/README.md) | 实验层入口：构建、测试、三个算法、新增算法、限制、RTX 5090 结果表 |
+| [`llm/experimental/DESIGN.md`](../../projects/llm/experimental/DESIGN.md) | 设计约定：规则 C1–C7，以及代码与工具输出引用的“DESIGN x.y”各节 |
+| [`kuda/experimental/README.md`](../../projects/kuda/experimental/README.md) | 实验核心（`ops_x`）的规则与新增核心的步骤 |
+| [`kuda/backends/README.md`](../../projects/kuda/backends/README.md) | 两个主机后端：`cuda_driver_b1` 与 `sim_host` |
+| [`kuda/backends/cuda_driver_b1/README_5090.md`](../../projects/kuda/backends/cuda_driver_b1/README_5090.md) | RTX 5090 上机指南 |
+| [`llm/scripts/README.md`](../../projects/llm/scripts/README.md) | 主机脚本、离线检查的细节、合并上游之后的流程 |
+
+项目文档用繁体中文写成。
+
+---
+
+回到 [28 KUDA](28-kuda.zh.md)；不认识的缩写请查[术语表](99-glossary.zh.md)。
