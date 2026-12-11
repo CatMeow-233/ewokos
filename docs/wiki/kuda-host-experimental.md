@@ -5,8 +5,8 @@
 > Goal: know what the `projects/` fork adds around KUDA and the llm engine
 > for an ordinary Linux PC: the RTX 5090 route (Route B1) and how far it has
 > been tested, the one-command offline gate `check_host.sh`, the experimental
-> tier where new training algorithms and kernels live next to the stable code,
-> and what to do after merging upstream. This page is an overview; the details
+> tier where new training algorithms, kernels and self-contained modules live
+> next to the stable code, and what to do after merging upstream. This page is an overview; the details
 > live in the documents under `projects/` linked at the end.
 >
 > Read [28 KUDA](28-kuda.md) first for the `ku*` API itself.
@@ -24,7 +24,7 @@ The fork's additions are host-side. The only upstream file it patches is
 upstream), listed in `README_5090.md`.
 
 Everything on this page was checked only on an x86-64 Linux host without a
-GPU (gcc 13, clang 18). The bring-up commands in section 1 ran there only
+GPU (gcc 13, clang 18, Python 3.13 with numpy). The bring-up commands in section 1 ran there only
 against a mock driver and a fake `nvcc`. **Nothing was run on a GPU or
 verified on an RTX 5090.**
 
@@ -82,9 +82,17 @@ failed, 2 a usage error. Without `system/` the `selftest` step and some `b1`
 items are reported as skipped (not as failures); the last line is then
 `結果：通過（1 項略過；1 項部分略過：b1）` with exit code 0, and a skipped
 check checked nothing. On the current tree both compilers give
-`結果：全部通過`, also when run from the main repository root as shown. Options (`--only`,
-`--skip`, `--list`, ...), statuses and every form of the last line are in
-[`llm/scripts/README.md`](../../projects/llm/scripts/README.md).
+`結果：全部通過`, also when run from the main repository root as shown; the `x`
+step reports `12 項，檢查通過 6492、失敗 0` (12 rows, 6492 passing checks).
+Some sub-checks of the `formula` module (section 3) need things a host may
+lack, such as `python3` 3.8 or later with numpy, a C++ compiler, or a clang
+that can emit AArch64 assembly. On a host without one of them that sub-check is
+skipped, the `x` step is reported as partly skipped, and the last line is
+`結果：通過（1 項部分略過：x）` with exit code 0. That is expected and not a
+failure, but the skipped sub-check checked nothing. For example, with no
+`python3` on `PATH` the `x` step reports 13 rows and 6486 passing checks.
+Options (`--only`, `--skip`, `--list`, ...), statuses and every form of the
+last line are in [`llm/scripts/README.md`](../../projects/llm/scripts/README.md).
 
 Run the gate with gcc and with clang before every commit to `projects/`.
 
@@ -130,14 +138,86 @@ The three algorithms (code in `llm/experimental/speed/`):
   bound** of the full-vocabulary KL, equal to it only when the two
   distributions have the same shape inside the tail; it is not the full KL.
 
-All results come from the CPU simulator; device paths are f32. Speed, memory
-and tokens-per-second results on the card are still marked
-"待 RTX 5090 實測" (to be measured on the RTX 5090) in the project docs.
+All results of the three algorithms come from the CPU simulator; device paths
+are f32. Speed, memory and tokens-per-second results on the card are still
+marked "待 RTX 5090 實測" (to be measured on the RTX 5090) in the project docs.
+
+Two **self-contained modules** use neither the engine nor the device; their
+libraries are plain C (the C standard library, plus libm for `ceql`) and run
+on the CPU only:
+
+- **`formula`** (`llm/experimental/formula/`): oblivious piecewise sparse
+  formula networks. A model with inputs x[0..n-1] and outputs o = 0..K-1 is a
+  sum of M sub-tables. Sub-table m has D_m hyperplane gates that are all
+  evaluated; their sign bits form a bucket index, and each of the 2^D_m
+  buckets is an affine function on a sparse support S_m:
+
+  ```
+  f_o(x) = Σ_m ( b[m][k_m(x)][o] + Σ_{j∈S_m} w[m][k_m(x)][o][j] · x[j] )
+  k_m(x) = Σ_{d<D_m} 2^d · 1[ <a[m][d], x> + c[m][d] > 0 ]
+  ```
+
+  The module has the API `fnet.h` (model, the `.fnet` text format, a float
+  evaluator with a fixed operation order, a double reference, and a
+  generator of branch-free C headers), the tool `fnetc` (`check`, `emit`,
+  `eval`, `gen`, `bench`), and a Python bridge `formula/py/fnetpy.py`
+  (Python 3.8 or later, standard library; numpy optional). The bridge writes,
+  reads, checks and evaluates `.fnet` models from Python data, and its
+  selftest compares its results bit for bit with `fnetc`.
+- **`ceql`** (`llm/experimental/ceql/`): the CEQL basis of an equation
+  learner, regularised through the complex plane. With u = w·x + b and
+  δ ≥ 0:
+
+  ```
+  phi_inv(u; δ) = Re( 1 / (u + iδ) ) = u / (u² + δ²)
+  phi_log(u; δ) = log | u + iδ |     = ½ · log(u² + δ²)
+  ```
+
+  Only the basis is there: values, exact derivatives, and the neuron forward
+  and backward pass, in f64 and f32.
+
+Both are reference implementations written from these formulas, not the code
+of the original research. Not included: a trainer, the tree executor and
+multi-start search around the CEQL basis, trained models, and a converter
+from existing model files to `.fnet` (the bridge reads only Python data and
+its own npz layout). No measurement made on other machines is reproduced.
+Nothing was run on a GPU or on AArch64 hardware; the AArch64 checks of the
+generated C read only the assembly that clang emits. A short run from
+`projects/`:
+
+```sh
+sh llm/experimental/build.sh sim
+mkdir -p llm/build/fnet_demo
+llm/build/x_sim/fnetc gen --inputs 4 --outputs 2 --tables 2 --gates 2 --support 2 --seed 7 -o llm/build/fnet_demo/small.fnet
+llm/build/x_sim/fnetc check llm/build/fnet_demo/small.fnet
+python3 -B llm/experimental/formula/py/fnetpy.py check llm/build/fnet_demo/small.fnet
+```
+
+Both checks print
+`格式正確：inputs 4、outputs 2、tables 2、係數 68 個、depth 2 到 2、support 最多 2 個`
+("format correct: ..."). `-B` keeps Python bytecode out of the source tree.
+
+**Modules by convention.** An experimental module is a directory
+`llm/experimental/<name>/` with `include/`, `src/*.c`, `tests/test_*.c` and
+optional tools `bin/<tool>.c`; it is found without editing any list.
+`build.sh sim` builds each tool as `llm/build/x_sim/<tool>` (this is how
+`fnetc` is built). Each test gets three environment variables: `X_MOD_BIN`
+(the built tools), `X_MOD_SRC` (the tree's `llm/experimental`, read only) and
+`X_TEST_CC` (the C compiler). The summary of the `x` step has one row per test
+(on the current tree 12 rows, among them `test_ceql` with 85 checks and
+`test_formula` with 346). It can also show three other kinds of row: a failed
+`tool:<name>` row for a tool that did not build; a skipped `mod:<name>` row
+for a module that has sources or tools but no test; and a skipped
+`test_<name>_skips` row when a test skipped sub-checks because the host lacks
+something. The skip lines are printed under that row, at most 10 of them.
+With one skipped row the result is `結果：通過（1 項略過）`, not `全部通過`. Without
+`python3`, for example, `test_formula` passes 340 checks and a
+`test_formula_skips` row appears.
 
 **Where a contributor starts:** read
 [`llm/experimental/README.md`](../../projects/llm/experimental/README.md)
-(its checklist for adding an algorithm as a module directory
-`llm/experimental/<name>/`) and the rules C1–C7 in
+(sections 4.5 and 4.6 for the two modules, and section 6, the checklist for
+adding a module directory `llm/experimental/<name>/`) and the rules C1–C7 in
 [`DESIGN.md`](../../projects/llm/experimental/DESIGN.md). For a new kernel,
 follow [`kuda/experimental/README.md`](../../projects/kuda/experimental/README.md)
 and run `sh kuda/experimental/ops/tests/abi_check.sh`. Then run the gate.
@@ -174,7 +254,7 @@ The full procedure is in
 | Document | Job |
 |---|---|
 | [`CLAUDE.md`](../../projects/CLAUDE.md) | short brief for the next maintainer: ownership map, rules, checks before every commit |
-| [`llm/experimental/README.md`](../../projects/llm/experimental/README.md) | entry point of the experimental tier: build, tests, the three algorithms, adding an algorithm, limits, RTX 5090 result table |
+| [`llm/experimental/README.md`](../../projects/llm/experimental/README.md) | entry point of the experimental tier: build, tests, the three algorithms, the modules `formula` and `ceql`, adding an algorithm or module, limits, RTX 5090 result table |
 | [`llm/experimental/DESIGN.md`](../../projects/llm/experimental/DESIGN.md) | design contract: rules C1–C7 and the "DESIGN x.y" sections cited by code and tool output |
 | [`kuda/experimental/README.md`](../../projects/kuda/experimental/README.md) | rules for experimental kernels (`ops_x`) and the steps for a new kernel |
 | [`kuda/backends/README.md`](../../projects/kuda/backends/README.md) | the two host backends: `cuda_driver_b1` and `sim_host` |

@@ -120,7 +120,7 @@ EwokOS 是一个真实存在的、可运行的微内核操作系统，**完全�
 | 章节 | 内容 |
 |------|------|
 | [99 术语表·专业名词速查](99-glossary.zh.md) | 全部缩写与专业名词：英文全称、含义、首次出现章节 |
-| [Linux 主机上的 KUDA：离线检查与实验层](kuda-host-experimental.zh.md) | 通往 RTX 5090 的路线 B1（只对假驱动测试过）；六步离线检查 `check_host.sh`；只新增的实验层（`ops_x`、RMSNorm 折叠、分块交叉熵、尾桶 KL）；合并上游之后要做的事 |
+| [Linux 主机上的 KUDA：离线检查与实验层](kuda-host-experimental.zh.md) | 通往 RTX 5090 的路线 B1（只对假驱动测试过）；六步离线检查 `check_host.sh`；只新增的实验层（`ops_x`、RMSNorm 折叠、分块交叉熵、尾桶 KL）与它的两个只在 CPU 上运行的自足模块（带 `fnetc` 工具和 Python 桥接的 `formula`、`ceql`）；合并上游之后要做的事 |
 
 ## 硬件要求
 

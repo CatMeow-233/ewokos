@@ -4,8 +4,8 @@
 >
 > 目标：了解 `projects/` 这个分支（fork）在普通 Linux PC 上围绕 KUDA 与
 > llm 引擎加了什么：RTX 5090 路线（路线 B1）以及它测试到什么程度、一条命令
-> 跑完的离线检查 `check_host.sh`、让新训练算法与核心（kernel）放在稳定代码
-> 旁边的实验层，以及合并上游之后要做的事。本页只是总览，细节在文末链接的
+> 跑完的离线检查 `check_host.sh`、让新训练算法、核心（kernel）与自足模块放在
+> 稳定代码旁边的实验层，以及合并上游之后要做的事。本页只是总览，细节在文末链接的
 > `projects/` 文档里。
 >
 > 请先读 [28 KUDA](28-kuda.zh.md) 了解 `ku*` API 本身。
@@ -20,7 +20,7 @@
 它唯一改动的上游文件是 `llm/libs/engine/src/llm.c`（主机构建开关，加上两处照搬上游的修正），
 列在 `README_5090.md` 里。
 
-本页的所有内容只在一台没有 GPU 的 x86-64 Linux 主机上检查过（gcc 13、clang 18）。
+本页的所有内容只在一台没有 GPU 的 x86-64 Linux 主机上检查过（gcc 13、clang 18、带 numpy 的 Python 3.13）。
 第 1 节的上机命令在那里只对假驱动和假的 `nvcc` 运行过。
 **没有任何东西在 GPU 上运行过，也没有在 RTX 5090 上验证过。**
 
@@ -72,8 +72,13 @@ sh projects/llm/scripts/check_host.sh --cc clang
 退出码 1 表示有步骤失败，2 表示用法错误。没有 `system/` 目录时，`selftest`
 步骤和 `b1` 的部分小项列为“略过”（不算失败）；这时最后一行是
 `結果：通過（1 項略過；1 項部分略過：b1）`、退出码 0，而略过的检查等于没有检查。
-在当前的树上，两种编译器都是 `結果：全部通過`，按上面那样从主仓库根目录执行也一样。选项（`--only`、`--skip`、`--list` 等）、状态与
-最后一行的各种形式见
+在当前的树上，两种编译器都是 `結果：全部通過`，按上面那样从主仓库根目录执行也一样；
+`x` 步骤报告 `12 項，檢查通過 6492、失敗 0`（12 行、6492 项检查通过）。
+`formula` 模块（第 3 节）有些小项需要主机上不一定有的东西，例如 3.8 以上带 numpy 的
+`python3`、C++ 编译器、能生成 AArch64 汇编的 clang。主机缺少其中一样时，那个小项被略过，
+`x` 步骤列为部分略过，最后一行是 `結果：通過（1 項部分略過：x）`、退出码 0。这是预期的，
+不是失败，但略过的小项等于没有检查。例如 `PATH` 上没有 `python3` 时，`x` 步骤报告 13 行、
+6486 项检查通过。选项（`--only`、`--skip`、`--list` 等）、状态与最后一行的各种形式见
 [`llm/scripts/README.md`](../../projects/llm/scripts/README.md)。
 
 每次向 `projects/` 提交之前，用 gcc 和 clang 各跑一次。
@@ -109,12 +114,69 @@ sh projects/llm/scripts/check_host.sh --cc clang
   之后的精确 KL 散度。它是全词表 KL 的**下界**，只有两个分布在尾桶内部的形状相同时
   才相等；它不是全词表 KL。
 
-所有结果都来自 CPU 模拟器；设备路径是 f32。显卡上的速度、显存与每秒 token 数，
-在项目文档里仍标为“待 RTX 5090 實測”（待在 RTX 5090 上实测）。
+三个算法的所有结果都来自 CPU 模拟器；设备路径是 f32。显卡上的速度、显存与每秒
+token 数，在项目文档里仍标为“待 RTX 5090 實測”（待在 RTX 5090 上实测）。
+
+两个**自足模块**既不用引擎也不用设备；它们的库是纯 C（C 标准库，`ceql` 另外用 libm），
+只在 CPU 上运行：
+
+- **`formula`**（`llm/experimental/formula/`）：无分支分段稀疏公式网络（oblivious
+  piecewise sparse formula network）。输入 x[0..n-1]、输出 o = 0..K-1 的模型是 M 个子表的和。
+  子表 m 有 D_m 个一定都会计算的超平面闸，它们的符号位组成桶的编号；2^D_m 个桶中的每一个
+  都是稀疏支撑集 S_m 上的仿射函数：
+
+  ```
+  f_o(x) = Σ_m ( b[m][k_m(x)][o] + Σ_{j∈S_m} w[m][k_m(x)][o][j] · x[j] )
+  k_m(x) = Σ_{d<D_m} 2^d · 1[ <a[m][d], x> + c[m][d] > 0 ]
+  ```
+
+  模块包括 API `fnet.h`（模型、`.fnet` 文本格式、运算顺序固定的 float 求值器、double
+  参考，以及生成无分支 C 头文件的生成器）、工具 `fnetc`（`check`、`emit`、`eval`、`gen`、
+  `bench`），以及 Python 桥接 `formula/py/fnetpy.py`（Python 3.8 以上，只用标准库；numpy
+  可选）。桥接从 Python 数据写出、读入、检查并求值 `.fnet` 模型，它的自我测试与 `fnetc`
+  逐位比对结果。
+- **`ceql`**（`llm/experimental/ceql/`）：方程学习器经复平面正则化的 CEQL 基底。令
+  u = w·x + b、δ ≥ 0：
+
+  ```
+  phi_inv(u; δ) = Re( 1 / (u + iδ) ) = u / (u² + δ²)
+  phi_log(u; δ) = log | u + iδ |     = ½ · log(u² + δ²)
+  ```
+
+  只有基底：数值、精确的导数、神经元的前向与反向，各有 f64 与 f32。
+
+两者都是照上面的公式写的参考实现，不是原始研究的代码。不包括：训练器、CEQL 基底外围的
+树状执行器与多起点搜索、训练好的模型，以及把现有模型文件转成 `.fnet` 的转换器（桥接只读
+Python 数据和它自己约定的 npz 布局）。其他机器上的测量都没有在这里重现。没有任何东西在
+GPU 或 AArch64 硬件上运行过；生成的 C 代码的 AArch64 检查只读 clang 生成的汇编。
+在 `projects/` 下的一次简短运行：
+
+```sh
+sh llm/experimental/build.sh sim
+mkdir -p llm/build/fnet_demo
+llm/build/x_sim/fnetc gen --inputs 4 --outputs 2 --tables 2 --gates 2 --support 2 --seed 7 -o llm/build/fnet_demo/small.fnet
+llm/build/x_sim/fnetc check llm/build/fnet_demo/small.fnet
+python3 -B llm/experimental/formula/py/fnetpy.py check llm/build/fnet_demo/small.fnet
+```
+
+两次检查都印出
+`格式正確：inputs 4、outputs 2、tables 2、係數 68 個、depth 2 到 2、support 最多 2 個`
+（“格式正确：……”）。`-B` 让 Python 字节码不进源码树。
+
+**按惯例找到的模块。** 实验模块是一个目录 `llm/experimental/<名称>/`，里面有 `include/`、
+`src/*.c`、`tests/test_*.c`，以及可有可无的工具 `bin/<工具>.c`；不用改任何清单就会被找到。
+`build.sh sim` 把每个工具建成 `llm/build/x_sim/<工具>`（`fnetc` 就是这样建出来的）。每个测试
+拿到三个环境变量：`X_MOD_BIN`（建好的工具）、`X_MOD_SRC`（这棵树的 `llm/experimental`，只读）
+和 `X_TEST_CC`（C 编译器）。`x` 步骤的总表每个测试一行（当前的树上 12 行，其中 `test_ceql`
+85 项检查、`test_formula` 346 项）。另外还可能出现三种行：没建好的工具是失败的 `tool:<名称>`；
+有源码或工具却没有测试的模块是略过的 `mod:<名称>`；测试因为主机缺少条件而略过小项时，是略过的
+`test_<名称>_skips`。略过的那些行印在这一行下面，最多 10 行。有一行略过时结果是
+`結果：通過（1 項略過）`，不是 `全部通過`。例如没有 `python3` 时，`test_formula` 通过
+340 项，并多出一行 `test_formula_skips`。
 
 **贡献者从哪里开始：** 先读
 [`llm/experimental/README.md`](../../projects/llm/experimental/README.md)
-（其中有把算法加成模块目录 `llm/experimental/<名称>/` 的检查清单）和
+（两个模块见第 4.5 与 4.6 节；第 6 节是把模块加成目录 `llm/experimental/<名称>/` 的检查清单）和
 [`DESIGN.md`](../../projects/llm/experimental/DESIGN.md) 里的规则 C1–C7。
 要加新核心时照 [`kuda/experimental/README.md`](../../projects/kuda/experimental/README.md)
 做，并运行 `sh kuda/experimental/ops/tests/abi_check.sh`。最后跑离线检查。
@@ -145,7 +207,7 @@ sh projects/llm/scripts/check_host.sh --cc clang
 | 文档 | 用途 |
 |---|---|
 | [`CLAUDE.md`](../../projects/CLAUDE.md) | 给下一位维护者的简介：归属划分、规则、每次提交前的检查 |
-| [`llm/experimental/README.md`](../../projects/llm/experimental/README.md) | 实验层入口：构建、测试、三个算法、新增算法、限制、RTX 5090 结果表 |
+| [`llm/experimental/README.md`](../../projects/llm/experimental/README.md) | 实验层入口：构建、测试、三个算法、`formula` 与 `ceql` 两个模块、新增算法或模块、限制、RTX 5090 结果表 |
 | [`llm/experimental/DESIGN.md`](../../projects/llm/experimental/DESIGN.md) | 设计约定：规则 C1–C7，以及代码与工具输出引用的“DESIGN x.y”各节 |
 | [`kuda/experimental/README.md`](../../projects/kuda/experimental/README.md) | 实验核心（`ops_x`）的规则与新增核心的步骤 |
 | [`kuda/backends/README.md`](../../projects/kuda/backends/README.md) | 两个主机后端：`cuda_driver_b1` 与 `sim_host` |
