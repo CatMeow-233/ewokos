@@ -72,13 +72,10 @@ static inline long double fabsl(long double x) {
 	return __builtin_fabsl(x);
 }
 
-static inline double sqrt(double x) {
-	return __builtin_sqrt(x);
-}
-
-static inline float sqrtf(float x) {
-	return __builtin_sqrtf(x);
-}
+/* sqrt/sqrtf 必须是普通声明:同名 static inline 包 __builtin 时,
+ * clang 的 errno 回退路径会递归解析到自身,把 x>=0 折叠成 NaN 常量 */
+double sqrt(double x);
+float sqrtf(float x);
 
 double sin(double x);
 float sinf(float x);
@@ -168,6 +165,28 @@ double nearbyint(double x);
 float nearbyintf(float x);
 double scalbn(double x, int exp);
 float scalbnf(float x, int exp);
+/* C99 error/gamma and residue functions.  The symbols have always been in
+ * openlibm (nm libopenlibm.a) but were never declared here, so callers got
+ * implicit int-returning declarations - silently wrong for double results.
+ * tgamma is the one exception: openlibm lacks it, so libgloss/compat.c
+ * provides a Lanczos implementation (added for the CPython math/cmath
+ * modules). */
+double expm1(double x);
+float expm1f(float x);
+double log1p(double x);
+float log1pf(float x);
+double erf(double x);
+float erff(float x);
+double erfc(double x);
+float erfcf(float x);
+double lgamma(double x);
+float lgammaf(float x);
+double tgamma(double x);
+float tgammaf(float x);
+double nextafter(double x, double y);
+float nextafterf(float x, float y);
+double remquo(double x, double y, int *quo);
+float remquof(float x, float y, int *quo);
 
 #ifdef __cplusplus
 }

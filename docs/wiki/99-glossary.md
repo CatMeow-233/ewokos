@@ -49,7 +49,7 @@
 |---|---|---|---|
 | **MMU** | Memory Management Unit | The hardware inside the CPU that translates virtual addresses into physical ones. | Ch. 05 |
 | **VA / PA** | Virtual / Physical Address | Virtual address / physical address. | Ch. 05 |
-| **Page** | — | The smallest unit of memory management; 4KB in EwokOS. | Ch. 05 |
+| **Page** | — | The smallest unit of memory management; fixed 4KB on ARM32/x86/RISC-V, selectable 4/16/64KB on AArch64 (raspi5/8gen3/orin/machine.virt use 16KB, raspix is limited to 4KB). | Ch. 05 |
 | **Page Table** | — | The translation table recording "virtual page → physical page + permissions", maintained by the kernel. | Ch. 05 |
 | **PTE** | Page Table Entry | One mapping record of "virtual page → physical page", with permission and attribute bits. | Ch. 05 |
 | **TLB** | Translation Lookaside Buffer | The page-table translation cache; the hardware caches recent translations for speed. | Ch. 05 |
@@ -58,7 +58,7 @@
 | **MAIR** | Memory Attribute Indirection Register | Defines attributes like "cacheable memory / device memory". | Ch. 05 |
 | **CoW** | Copy-On-Write | At fork, parent and child share physical pages; only the one who writes first triggers a copy — implemented with page reference counts. | Ch. 05/07 |
 | **page reference count** | — | The `_pages_ref` array, recording how many page tables reference each physical page — the basis of CoW. | Ch. 05 |
-| **kalloc** | — | The kernel's physical-page allocator, in units of 4KB pages, also managing 1KB small blocks. | Ch. 05 |
+| **kalloc** | — | The kernel's physical-page allocator, in units of physical pages (PAGE_SIZE), also managing 1KB small blocks. | Ch. 05 |
 | **kmalloc** | — | The kernel heap, allocating small objects of any size, like userland malloc. | Ch. 05 |
 | **shm** | Shared Memory | Two processes mapping the same physical page, for zero-copy transfer of big data. | Ch. 09/13 |
 | **page fault** | — | The exception triggered by accessing an unmapped virtual page; the kernel uses it to allocate physical pages on demand. | Ch. 05 |
@@ -94,6 +94,22 @@
 | **context switch** | — | The procedure of saving one process's registers and loading another's. | Ch. 07 |
 | **zombie** | — | A process that has exited but not yet been reaped by its parent; occupies a process-table slot. | Ch. 07 |
 | **context hijacking** | — | In single-task IPC mode, the kernel directly borrows the service process's main context to execute a callback. | Ch. 09 |
+
+## 4b. SMP Locking & RCU
+
+| Term | Full name | Meaning and explanation | Appears in |
+|---|---|---|---|
+| **BKL** | Big Kernel Lock | One global spinlock serializing every kernel entry. EwokOS keeps it: microkernel critical sections are microsecond-scale, so contention is low. | Ch. 33 |
+| **RCU** | Read-Copy-Update | Readers dereference published pointers locklessly; writers defer freeing the old version until every core passes a quiescent state. EwokOS ships a small "RCU-lite". | Ch. 33 |
+| **QS** | Quiescent State | A point where a core provably holds no RCU-protected reference: context switch, return to user, idle entry. | Ch. 33 |
+| **grace period** | — | The window from un-publication until every core has reported a QS; deferred frees wait for it. EwokOS uses a generation counter advanced by the 1Hz zombie sweep. | Ch. 33 |
+| **call_rcu** | — | Queues a callback to free an object after one grace period; on UP builds it runs immediately. | Ch. 33 |
+| **expedited rendezvous** | — | stop-machine-lite: IPI every core to a park point (local TLB flush + generation-stamped ack) so the initiator can retarget PTEs safely — unlocks SMP page compaction. The generation stamp invalidates stale acks across back-to-back quanta (no ABA race). | Ch. 33 |
+| **TLB shootdown** | — | Cross-core TLB invalidation after a mapping change. The full `flush_tlb()` uses IPI/SBI remote fences; inside the rendezvous only `flush_tlb_local()` is legal, or parked cores deadlock it. | Ch. 23/33 |
+| **klockstat** | — | Guest tool over `SYS_KLOCK_STATS`: BKL acquire/contention counts, wait/hold totals, longest hold with its syscall site, log2-usec hold histogram; `-r` resets, `-w` measures a window. | Ch. 33 |
+| **compaction quantum** | — | One work-budgeted slice of the restartable compaction scan (validation checks + `page_move` attempts); the BKL and rendezvous are dropped between quanta so a large evacuation never stalls other cores for its whole duration. | Ch. 33 |
+| **reserve partition** | — | The page free list split into [general \| shm-reserve \| dma-reserve]: general allocation drains general RAM first, shm-reserve next, dma-reserve last, so unmovable kernel pages stay out of the ranges where compaction must win windows. | Ch. 05/33 |
+| **page-table pool** | — | A fixed physical region carved at boot (`kalloc_pt_pool_init`) serving all page-table pages via `kalloc_page_table`/`kfree_page_table`; tables are unmovable (referenced by TABLE descriptors, refs==0), so keeping them in one region keeps shm/dma compaction windows winnable. Falls back to `kalloc_page` when drained. | Ch. 05/07/33 |
 
 ## 5. IPC and the Microkernel
 
@@ -150,7 +166,7 @@
 | **wsr / winr** | Workspace / Window Rect | The workspace rect (where the app draws) / the window outer-frame rect (including title bar, borders, shadow; computed by xwm). | Ch. 20 |
 | **frame_g** | Frame Graph | Each window's decoration-layer shared-memory canvas, on which xwm draws the title bar/buttons/borders. | Ch. 20 |
 | **frame areas (hot zones)** | — | The hit-test rectangles for the title bar, close/maximize/minimize buttons, and resize corner — computed by xwm, cached by xserverd. | Ch. 20 |
-| **theme** | — | A window-appearance style pack (ewokwm, misawm, openlook, etc.), chosen by `XTHEME`. | Ch. 13 |
+| **theme** | — | A window-appearance style pack (ewokwm, misawm, openlook, etc.), chosen by the `"theme"` key in `/etc/x/x.json`. | Ch. 13 |
 | **ARGB** | Alpha-Red-Green-Blue | 32 bits per pixel: 8 bits of alpha + three color channels. | Ch. 13 |
 | **font rendering** | — | Turning character outlines into pixel rasters, provided by the fontd service. | Ch. 13 |
 
@@ -170,9 +186,14 @@
 | **ir3** | — | mesa freedreno's shader compiler back end for Adreno (a6xx target). | Ch. 27/28 |
 | **SASS** | Shader ASSembly | NVIDIA's native GPU machine instruction set (sm_87 on GA10B). | Ch. 27 |
 | **cubin** | CUDA binary | An ELF container of compiled NVIDIA GPU code (SASS) plus kernel metadata. | Ch. 27/28 |
-| **PTX** | Parallel Thread Execution | NVIDIA's virtual ISA; KUDA does not JIT it — compile offline with `nvcc -cubin`. | Ch. 28 |
+| **PTX** | Parallel Thread Execution | NVIDIA's virtual ISA; KUDA deliberately does not JIT it — the operator set is closed, so compile offline with `kudacc` or `nvcc -cubin` (Ch. 31; GA10B, raspi5 and Adreno 690 board-verified). | Ch. 28/31 |
 | **JIT** | Just-In-Time compilation | Compiling at load/run time instead of ahead of time. | Ch. 28 |
-| **QMD** | Queue Meta Data | The NVIDIA launch descriptor (v3.0 on GA10B) describing grid/block/params for a compute launch. | Ch. 27/28 |
+| **QMD** | Queue Meta Data | The NVIDIA launch descriptor (v3.0 on GA10B) describing grid/block/params for a compute launch. | Ch. 27/28/32 |
+| **CUDA Graph** | — | A recorded set of kernel launches and their dependencies, replayed with one call; KUDA implements the `cuGraph*` driver-API surface (`kuGraph*`) with kernel/empty nodes only. | Ch. 32 |
+| **graph instantiation / exec** | — | Turning a built/captured graph into a replayable object (`kuGraphInstantiate` → `CUgraphExec`): topological order + backend pre-build; `kuGraphLaunch` replays the exec. | Ch. 32 |
+| **stream capture** | — | Recording launches into a graph instead of submitting them (`kuStreamBeginCapture`/`EndCapture`); in KUDA a single flag check at `kuLaunchKernel`, with event fork/join. | Ch. 32 |
+| **doorbell** | — | The register write that tells the GPU new work is queued; a KUDA graph exec on GA10B rings it **once for the whole batch** (`defer_doorbell`). | Ch. 27/32 |
+| **QMD template** | — | A per-node QMD + cb0 image pre-built at graph instantiation on GA10B; exec copies it into a queue slot and patches only the cb0 address and release payload. | Ch. 32 |
 | **CE** | Copy Engine | NVIDIA's DMA copy engine; blits without GR falcons. | Ch. 27 |
 | **VIC** | Video Image Compositor | Tegra's separate 2D engine (fill/blit/scale/rotate), integrated into xwin. | Ch. 27 |
 | **GMMU** | Graphics Memory Management Unit | The GPU's MMU; GA10B has a real one (v2), VideoCore has none (physical addresses). | Ch. 27 |
@@ -186,6 +207,10 @@
 | **occupancy** | — | How many blocks/warps fit per SM given register/shared-memory footprints; the `kuOccupancy*` API. | Ch. 28 |
 | **NDRange** | N-Dimensional Range | OpenCL's grid of work-items; one GPU dispatch per NDRange. | Ch. 27 |
 | **KUDA** | — | EwokOS's CUDA-driver-API-compatible layer (`ku*`/`KU_*` prefix, `CU*` types kept). | Ch. 28 |
+| **PyTorch subset** | — | EwokOS's inference-first torch-compatible API (`projects/PyTorch`): tensors/nn/npz I/O dispatching through KUDA. | Ch. 29 |
+| **libtorch.a** | — | The subset's C core: tensor lifecycle/views, CPU ops, KUDA device glue, op→kernel dispatch. | Ch. 29 |
+| **_torch** | — | The static CPython builtin extension exposing the torch C core (no dlopen in this port). | Ch. 29 |
+| **npz** | NumPy Zip archive | Uncompressed zip of `.npy` members; the subset's save/load format (never pickle). | Ch. 29 |
 | **GEMV** | General Matrix-Vector multiply | The bandwidth-bound core operation of LLM decode. | Ch. 28 |
 | **RMSNorm** | Root Mean Square Normalization | The normalization layer used by Llama-style models. | Ch. 28 |
 | **RoPE** | Rotary Position Embedding | Position encoding applied by rotating query/key pairs. | Ch. 28 |
@@ -193,7 +218,17 @@
 | **GQA** | Grouped-Query Attention | Attention variant sharing key/value heads across query heads. | Ch. 28 |
 | **LLM** | Large Language Model | Transformer text models; KUDA's operator set runs their decode on Adreno 690. | Ch. 27/28 |
 | **tok/s** | tokens per second | Decode throughput measure. | Ch. 28 |
-| **Q4_K_M / Q6_K** | — | llama.cpp K-quant weight formats (4/6-bit, mixed per-tensor precision). | Ch. 28 |
+| **Q4_K_M / Q6_K** | — | llama.cpp K-quant weight formats (4/6-bit, mixed per-tensor precision). | Ch. 28/29/30 |
+| **vLLM subset** | — | EwokOS's vLLM-compatible serving layer (`projects/vLLM`): continuous-batching engine + OpenAI-compatible HTTP server over the torch subset. | Ch. 30 |
+| **_vllm** | — | Static CPython builtin bridging `projects/llm`'s GGUF parse/dequantize and tokenizer C libraries into the vllm package. | Ch. 30 |
+| **GGUF** | GPT-Generated Unified Format | llama.cpp's model container: metadata + tensors (incl. K-quants); one of the vLLM loading formats. | Ch. 30 |
+| **safetensors** | — | HuggingFace's tensor container (JSON header + raw data, no pickle); one of the vLLM loading formats. | Ch. 30 |
+| **KV cache** | Key/Value cache | Per-token attention keys/values cached so decode never recomputes the prefix. | Ch. 30 |
+| **paged KV / block table** | — | KV cache split into fixed-size blocks; a block table maps logical blocks to ref-counted physical ones, enabling CoW sharing and prefix caching. | Ch. 30 |
+| **continuous batching** | — | Mixing prefill and decode in one engine step so new requests join the running batch without waiting. | Ch. 30 |
+| **prefill / decode** | — | The prompt-processing phase (all prompt tokens at once) vs the token-by-token generation phase. | Ch. 30 |
+| **SSE** | Server-Sent Events | HTTP streaming of `data:` lines; the OpenAI `"stream": true` wire format, terminated by `data: [DONE]`. | Ch. 30 |
+| **FCFS** | First Come, First Served | The vLLM subset's scheduling order. | Ch. 30 |
 | **WPR** | Write Protected Region | The secure carve-out GA10B firmware boots from (WPR1). | Ch. 27 |
 | **PMU** | Power Management Unit | GA10B's power microcontroller running an RTOS; its dmesg ring must be acked. | Ch. 27 |
 | **FECS / GPCCS** | Front End / GPC Context Switch | The GR falcon microcontrollers handling context switch, HS-signed at boot. | Ch. 27 |
@@ -211,7 +246,7 @@
 | **toolchain** | — | The collection of cross-compiler + assembler + linker (e.g. aarch64-none-elf-gcc). | Ch. 02 |
 | **QEMU** | Quick Emulator | The open-source hardware emulator, running the system without a real machine. | Ch. 02 |
 | **rootfs** | Root Filesystem | The root filesystem image, containing all of the system's files, flashed into the SD card. | Ch. 12 |
-| **init** | — | Process number 1 (0 in EwokOS), the ancestor of all user processes, responsible for bringing up the whole system. | Ch. 11 |
+| **init** | — | Process number 0 (EwokOS's process numbering starts from 0), the ancestor of all user processes, responsible for bringing up the whole system. | Ch. 11 |
 | **shell** | — | The command-line interpreter, reading user input and executing commands. | Ch. 11 |
 | **spinlock** | — | A busy-waiting mutex, suited to the kernel's short critical sections (especially under SMP). | Ch. 07/09 |
 | **critical section** | — | A code segment only one execution flow may enter at a time. | Ch. 07 |

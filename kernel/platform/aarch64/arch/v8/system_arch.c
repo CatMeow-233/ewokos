@@ -66,6 +66,12 @@ void flush_tlb(void) {
     __flush_tlb();
 }
 
+/* tlbi vmalle1is is hardware-broadcast: parked cores complete it without
+ * software, so this is safe inside the RCU expedited rendezvous. */
+void flush_tlb_local(void) {
+    __flush_tlb();
+}
+
 /* See the flush_tlb_nosweep() contract in <kernel/system.h>: on aarch64 the
  * walk is PIPT-coherent and the DSB inside __flush_tlb() publishes the PTE
  * store, so the nosweep form is identical to flush_tlb(). */
@@ -89,6 +95,26 @@ void dcache_inval_range(const void* start, uint32_t size) {
     if(size == 0)
         return;
     __dcache_inval_poc_range((uint64_t)start, (uint64_t)start + size);
+}
+
+#define AARCH64_CACHE_LINE 64u
+
+int arch_cache_op(const void* start, uint32_t size, uint32_t op) {
+    if(op > ARCH_CACHE_OP_CLEAN_INVAL)
+        return -1;
+    uint64_t a = (uint64_t)start & ~(uint64_t)(AARCH64_CACHE_LINE - 1u);
+    uint64_t e = ((uint64_t)start + size + AARCH64_CACHE_LINE - 1u) &
+                 ~(uint64_t)(AARCH64_CACHE_LINE - 1u);
+    for(; a < e; a += AARCH64_CACHE_LINE) {
+        if(op == ARCH_CACHE_OP_CLEAN)
+            __asm__ volatile("dc cvac, %0" :: "r"(a) : "memory");
+        else if(op == ARCH_CACHE_OP_INVAL)
+            __asm__ volatile("dc ivac, %0" :: "r"(a) : "memory");
+        else
+            __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    return 0;
 }
 
 void flush_tlb_addr(ewokos_addr_t addr) {

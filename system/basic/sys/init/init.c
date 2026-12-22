@@ -18,8 +18,9 @@
 #include "cap_policy.h"
 #include <bsp/bsp_init.h>
 
-/* Per-machine driver namespace and PCIe-owner path, answered at runtime
- * by this machine's libbsp (bsp_init contract) -- no platform macros. */
+/* Per-machine driver namespace, PCIe-owner path and rescue-console serial
+ * daemon, answered at runtime by this machine's libbsp (bsp_init contract)
+ * -- no platform macros. */
 static char _pcied_path[64];
 static size_t _pcied_len;
 
@@ -98,6 +99,8 @@ static int32_t exec_from_storage(const char* prog, const char* cmdline,
 #define ROOTFS_NET  5
 
 static int _bootnet;
+static int _ramfs_ready;
+static int _direct_root;
 
 /* Optional early PCIe owners survive switchroot.  Filter a duplicate entry
  * only when the early profile actually registered the host service. */
@@ -116,6 +119,7 @@ static int write_all(int fd, const char* data, off_t size) {
 
 static int make_init_without_pcied(const char* source, const char* target) {
     char text[8192];
+    char filtered[8192];
     int source_fd = open(source, O_RDONLY);
     if(source_fd < 0) {
         klog("init: filter open failed %s\n", source);
@@ -129,14 +133,9 @@ static int make_init_without_pcied(const char* source, const char* target) {
     }
     off_t size = read_size;
 
-    int fd = open(target, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if(fd < 0) {
-        klog("init: filter target open failed %s\n", target);
-        return -1;
-    }
-
+    /* Build the filtered copy in memory first. */
+    off_t out = 0;
     off_t line = 0;
-    int rc = 0;
     for(off_t i = 0; i <= size; i++) {
         if(i != size && text[i] != '\n')
             continue;
@@ -149,12 +148,32 @@ static int make_init_without_pcied(const char* source, const char* target) {
                 break;
             }
         }
-        if(!skip && write_all(fd, text + line, end - line) != 0) {
-            rc = -1;
-            break;
+        if(!skip) {
+            memcpy(filtered + out, text + line, end - line);
+            out += end - line;
         }
         line = end;
     }
+
+    /* Steady-state boots re-filter the same profiles every time; the SD
+     * write channel costs hundreds of ms per small file (and can stall for
+     * seconds), so skip the rewrite when the existing copy already matches.
+     * This also keeps the truncate-then-write window off the hot path. */
+    int fd = open(target, O_RDONLY);
+    if(fd >= 0) {
+        char old[8192];
+        ssize_t old_size = read(fd, old, sizeof(old));
+        close(fd);
+        if(old_size == out && memcmp(old, filtered, out) == 0)
+            return 0;
+    }
+
+    fd = open(target, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if(fd < 0) {
+        klog("init: filter target open failed %s\n", target);
+        return -1;
+    }
+    int rc = write_all(fd, filtered, out);
     close(fd);
     return rc;
 }
@@ -198,7 +217,9 @@ static int run_before_vfs_mode(const char* cmd, int wait_exit) {
 
     int pid = fork();
     if(pid == 0) {
-        if(exec_from_storage(prog, cmd, -1) != 0) {
+        int res = _ramfs_ready ? proc_exec(cmd) :
+                exec_from_storage(prog, cmd, -1);
+        if(res != 0) {
             klog("init: %s [failed]!\n", cmd);
             exit(-1);
         }
@@ -262,8 +283,55 @@ static int rootfs_policy(void) {
     return policy;
 }
 
+static int profile_starts_usbhostd(void) {
+    char text[8192];
+    for(int i = 0; i <= 8; i++) {
+        char path[32];
+        if(i == 8)
+            snprintf(path, sizeof(path), "/etc/init.rd");
+        else
+            snprintf(path, sizeof(path), "/etc/init%d.rd", i);
+        int fd = open(path, O_RDONLY);
+        if(fd < 0)
+            continue;
+        ssize_t n = read(fd, text, sizeof(text) - 1);
+        close(fd);
+        if(n <= 0)
+            continue;
+        text[n] = 0;
+        for(ssize_t p = 0; p < n; ) {
+            ssize_t end = p;
+            while(end < n && text[end] != '\n')
+                end++;
+            ssize_t q = p;
+            while(q < end && (text[q] == ' ' || text[q] == '\t'))
+                q++;
+            if(q < end && text[q] != '#' && text[q] != 0) {
+                for(ssize_t j = q; j + 8 <= end; j++) {
+                    if(memcmp(text + j, "usbhostd", 8) == 0)
+                        return 1;
+                }
+            }
+            p = end + (end < n ? 1 : 0);
+        }
+    }
+    return 0;
+}
+
 static int start_usb_host(void) {
     char cmd[FS_FULL_NAME_MAX];
+    /* A boot profile or persistent profile may already start a usbhostd
+     * (Strix Halo mounts it at /dev/hid0); switchroot keeps the daemon alive
+     * and owning the controller.  A second instance runs bsp_usb_init() again
+     * and resets xHCI underneath the first one, which wedges the bus. */
+    if(dev_get_pid("/dev/usb0") > 0) {
+        klog("init: usb host already running\n");
+        return 0;
+    }
+    if(profile_starts_usbhostd()) {
+        klog("init: usbhostd is started by root profile\n");
+        return 0;
+    }
     snprintf(cmd, sizeof(cmd), "/drivers/%s/usbhostd /dev/usb0 --no-msc-mount",
             bsp_init_driver_dir());
     return run_before_vfs(cmd);
@@ -420,9 +488,7 @@ static int run_init(const char* init_file) {
     if(pid == 0) {
         char cmd[FS_FULL_NAME_MAX];
         snprintf(cmd, FS_FULL_NAME_MAX-1, "/bin/shell %s", exec_file);
-        //klog("\ninit: loading '%s' ... \n", init_file);
         if(proc_exec(cmd) != 0) {
-            //klog("[failed]!\n");
             exit(-1);
         }
     }
@@ -469,7 +535,8 @@ static void idle(void) {
 static void rescue_shell(void) {
     char cmd[FS_FULL_NAME_MAX];
     klog("init: starting rescue shell\n");
-    snprintf(cmd, sizeof(cmd), "/drivers/%s/uartd /dev/tty0", bsp_init_driver_dir());
+    snprintf(cmd, sizeof(cmd), "/drivers/%s/%s /dev/tty0",
+            bsp_init_driver_dir(), bsp_init_serial_driver());
     run_before_vfs(cmd);
     run_before_vfs("/sbin/sessiond");
     run_before_vfs("/bin/bgrun /bin/session -r -t /dev/tty0");
@@ -478,8 +545,8 @@ static void rescue_shell(void) {
 }
 
 int main(int argc, char** argv) {
-    (void)argc;
-    (void)argv;
+    _ramfs_ready = argc > 1 && strcmp(argv[1], "--ramfs-ready") == 0;
+    _direct_root = argc > 1 && strcmp(argv[1], "--direct-root") == 0;
 
     if(((int16_t)getuid()) > 0) {
         klog("process 'init' can only loaded with root!\n");
@@ -489,20 +556,35 @@ int main(int argc, char** argv) {
     if(getpid() != 0) //not first proc, must be cpu core idle
         idle();
 
+    cap_policy_install_defaults();
+
     snprintf(_pcied_path, sizeof(_pcied_path), "/drivers/%s/pcied",
             bsp_init_driver_dir());
     _pcied_len = strlen(_pcied_path);
 
-    if(run_before_vfs("/sbin/core") != 0 ||
-            run_before_vfs("/sbin/vfsd") != 0)
+    /* /sbin/boot already brought up core, vfsd and the boot RAMFS before it
+     * re-executed init with --ramfs-ready; --direct-root means no firmware
+     * boot image exists and sdfsd has to serve the persistent rootfs itself. */
+    if(!_ramfs_ready &&
+            (run_before_vfs("/sbin/core") != 0 ||
+             run_before_vfs("/sbin/vfsd") != 0))
+        return -1;
+    if(_direct_root && run_before_vfs("/sbin/sdfsd") != 0)
         return -1;
 
-    if(bsp_init_has_bootfs()) {
+    if(!_direct_root && bsp_init_has_bootfs()) {
         /* Mount the boot image at the initial root long enough to execute its
          * early profile.  The same daemon is moved to /boot after the persistent
          * rootfs replaces that initial root. */
-        if(start_bootfs() != 0)
+        if(!_ramfs_ready && start_bootfs() != 0)
             return -1;
+        /* core/vfsd are up and the boot filesystem is mounted at /: every
+         * later command can be executed through the VFS.  Falling back to
+         * read_fs in a forked child would call bsp_sd_init() and re-derive
+         * the storage stack from the disk -- on an NVMe root just mounted by
+         * sdfsd -n that reinitialises (resets) the controller under its live
+         * queues. */
+        _ramfs_ready = 1;
         /* On platforms whose PCIe bring-up power-cycles a module shared with
          * the USB bus (WLAN on PCIe, BT on USB), the cold-cycle churns the bus
          * while the early usbhostd is scanning it, and transient read failures
@@ -612,7 +694,7 @@ int main(int argc, char** argv) {
         }
         if(_pcie_owner_active)
             prepare_persistent_profiles();
-    } else {
+    } else if(!_direct_root) {
         if(run_before_vfs("/sbin/sdfsd") != 0)
             return -1;
     }

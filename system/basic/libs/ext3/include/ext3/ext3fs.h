@@ -37,6 +37,17 @@ int32_t ext3_init_ro_ex2(ext3_t* ext3, read_block_func_t read_block, read_blocks
 		write_block_func_t write_block, write_blocks_func_t write_blocks,
 		flush_func_t flush, uint32_t buffer_size);
 
+/* Replay committed transactions for a read-only reader, without recording a
+ * mount.  A boot loader reads the card before any filesystem daemon owns it:
+ * ext3_commit checkpoints immediately, so a power cut between publishing a
+ * transaction and checkpointing it leaves the home locations stale.  Without
+ * replay the boot sees the pre-transaction filesystem and a freshly written
+ * /sbin binary is simply absent.  Replaying is idempotent and leaves the log
+ * empty, so the daemon that mounts next finds nothing to redo.  Returns 0 when
+ * there is no journal or replay succeeded, -1 when the journal is unusable
+ * (the caller can still fall back to the stale view). */
+int32_t ext3_recover_ro(ext3_t* ext3);
+
 static inline int ext3_is_readonly(const ext3_t* ext3) {
 	return ext3 != NULL && ext3->readonly != 0;
 }
@@ -49,6 +60,8 @@ static inline int ext3_is_readonly(const ext3_t* ext3) {
  * superblock.  Returns EXT3_PROBE_EXT3, EXT3_PROBE_EXT2 or
  * EXT3_PROBE_NONE (not an ext filesystem).
  */
+int32_t ext3_read_phys(ext3_t* ext3, EXT3_INODE* node, char *buf, uint64_t buf_phys,
+		int32_t nbytes, off_t offset);
 int32_t ext3_probe(read_block_func_t read_block);
 
 void ext3_quit(ext3_t* ext3);
@@ -70,6 +83,11 @@ int32_t ext3_read(ext3_t* ext3, EXT3_INODE* node, char *buf, int32_t nbytes, off
 int32_t ext3_read_block(ext3_t* ext3, EXT3_INODE* node, char *buf, int32_t nbytes, off_t offset);
 
 int32_t ext3_write(ext3_t* ext3, EXT3_INODE* node, const char *data, int32_t nbytes, off_t offset);
+
+/* Zero-copy write from a caller DMA buffer (buf_phys); full-block runs go
+ * straight to the device.  Returns bytes written (short on sub-block tail). */
+int32_t ext3_write_phys(ext3_t* ext3, EXT3_INODE* node, const char *data,
+		uint64_t buf_phys, int32_t nbytes, off_t offset);
 
 int32_t ext3_truncate(ext3_t* ext3, uint32_t ino, EXT3_INODE* node);
 

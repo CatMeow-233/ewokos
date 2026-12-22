@@ -48,7 +48,11 @@ enum {
 	G2D_DEV_CNTL_CL_FINISH,
 	/* CL_BATCH carries up to G2D_CL_BATCH_MAX queued launches (uniforms
 	   inline) in one round trip, optionally followed by CL_FINISH. */
-	G2D_DEV_CNTL_CL_BATCH
+	G2D_DEV_CNTL_CL_BATCH,
+	/* GPU raw clear: overwrite a canvas rect with color verbatim (no alpha
+	   blending); implemented only on hardware back ends with a GPU fill path,
+	   never with a CPU fallback. Appended last to preserve command values. */
+	G2D_DEV_CNTL_CLEAN_RECT
 };
 
 /* portablegl GPU (V3D 3D-pipeline) offload.  Only the raspi5 back end
@@ -96,7 +100,7 @@ enum {
    L2 clean+invalidate + IRQ wait + IPC round-trip independent of triangle
    count, so batching a mesh into a single dispatch is what makes the GPU path
    beat the CPU rasterizer.  Must stay >= the client's PGL_G3D_MAX_VERTS. */
-#define G2D_PGL_MAX_VERTS 32768u
+#define G2D_PGL_MAX_VERTS 131072u
 
 /* Maximum texture units a compiled FS may bind (iChannel0..iChannelN).
    Sized to cover the shadertoy set (max 3 channels in the_cave) with one
@@ -153,26 +157,32 @@ typedef struct {
    same segment and operates on it in place. the driver owns no canvas
    of its own, every request carries the canvases it works on.
    every shm segment is physically contiguous (device-reachable), so
-   hardware 2d paths can always work on its physical addresses; phy may
-   carry the resolved physical base of the segment, or 0 (the usual case)
-   to let the driver resolve it with shm_phy_addr when it first attaches
-   the segment - the driver caches the attach, so a client-side
-   translation would be a syscall per canvas per request for nothing.
+   hardware 2d paths can always work on its physical addresses. the
+   physical base is ALWAYS resolved by the driver with shm_phy_addr on
+   the first attach (and cached afterwards); phy is a security boundary,
+   not an optimization: a non-zero phy is only cross-checked against the
+   resolved base and the request is rejected on mismatch, never trusted
+   as an address for the hardware. size is likewise validated against
+   the kernel's real segment bounds on attach, so a claim reaching past
+   the segment is rejected.
    when dma == 1 the canvas lives in dma memory instead: addr is the
    buffer address returned by dma_alloc() (a vaddr in the sys_dma v
    window, mapped only into the allocator; the g2d driver mem-maps it
    on attach) and shm_id is ignored.  dma == 2 selects a byte subrange
    of a shm canvas: shm_id/size identify the whole segment, addr is the
-   byte offset, and w*h*4 describes the exposed span. */
+   byte offset, and w*h*4 describes the exposed span (offset+span is
+   bounded by the validated segment size). */
 typedef struct {
 	int32_t shm_id;
 	uint8_t dma;      /* 0: shm, 1: dma, 2: shm byte subrange */
 	uint8_t reserved[3];
-	uint32_t size;  /* segment size in bytes, must be >= w*h*4 */
+	uint32_t size;  /* segment size in bytes, must be >= w*h*4 and fit
+	                   the kernel's real segment bounds */
 	uint32_t w;
 	uint32_t h;
 	ewokos_addr_t addr; /* dma address of the buffer when dma != 0 */
-	ewokos_addr_t phy;  /* physical base of the buffer (0 = driver resolves) */
+	ewokos_addr_t phy;  /* 0, or the exact physical base the driver will
+	                       resolve (mismatch rejects); never trusted */
 } g2d_canvas_t;
 
 typedef struct {
@@ -180,6 +190,14 @@ typedef struct {
 	g2d_rect_t rect;
 	uint32_t color;
 } g2d_fill_req_t;
+
+/* GPU raw clean (clear) request: rect pixels of dst become color verbatim
+   (including transparent 0 or translucent ARGB), clipped to canvas bounds. */
+typedef struct {
+	g2d_canvas_t dst;
+	g2d_rect_t rect;
+	uint32_t color;
+} g2d_clean_req_t;
 
 /* solid/alpha filled triangle (x1,y1)-(x2,y2)-(x3,y3) rasterized into the
    dst canvas with the same scanline fill the software reference uses
@@ -823,6 +841,15 @@ static inline void g2d_fill_req_init(g2d_fill_req_t* req, g2d_canvas_t dst, g2d_
 	req->color = color;
 }
 
+static inline void g2d_clean_req_init(g2d_clean_req_t* req, g2d_canvas_t dst, g2d_rect_t rect, uint32_t color) {
+	if(req == NULL)
+		return;
+	memset(req, 0, sizeof(*req));
+	req->dst = dst;
+	req->rect = rect;
+	req->color = color;
+}
+
 static inline void g2d_triangle_req_init(g2d_triangle_req_t* req, g2d_canvas_t dst,
 		int32_t x1, int32_t y1, int32_t x2, int32_t y2, int32_t x3, int32_t y3,
 		uint32_t color) {
@@ -1089,6 +1116,7 @@ void g2d_shm_free(uint32_t* pixels);
 
 /* all of these answer with the G2D_* result codes above */
 int g2d_fill_rect(const g2d_fill_req_t* req);
+int g2d_clean_rect(const g2d_clean_req_t* req);
 int g2d_fill_triangle(const g2d_triangle_req_t* req);
 int g2d_blit(const g2d_blit_req_t* req);
 int g2d_blit_alpha(const g2d_blit_req_t* req);

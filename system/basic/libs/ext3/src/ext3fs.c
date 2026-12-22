@@ -6,6 +6,7 @@
 #include <time.h>
 #include <ewoksys/mstr.h>
 #include <ewoksys/klog.h>
+#include <pthread.h>
 
 /*
  * ext3 filesystem operations.
@@ -50,6 +51,8 @@ static char* ext3_get_inode_bitmap(ext3_t* ext3, uint32_t blk);
 static uint32_t* ext3_get_cached_indirect_block(ext3_t* ext3, uint32_t blk);
 static int32_t ext3_get_data_block(ext3_t* ext3, EXT3_INODE* node, int32_t lbk, int32_t* blk);
 static int32_t ext3_read_indirect_block(ext3_t* ext3, uint32_t blk, uint32_t* buf);
+static void ext3_prefetch_indirect(ext3_t* ext3, const uint32_t* ptrs,
+        uint32_t idx, uint32_t entries);
 
 /* A read may block in device IO while another reader maps another inode.
  * Keep its indirect-pointer snapshot private to this read, rather than
@@ -73,6 +76,38 @@ static char* _cached_inode_bitmap = NULL;
 static uint32_t _cached_indirect_blk = 0;
 static uint8_t _cached_indirect_dirty = 0;
 static uint32_t _cached_indirect_block[EXT3_MAX_BLOCK_SIZE / sizeof(uint32_t)];
+
+/* Indirect-pointer blocks re-read on every logical block mapping.  The
+ * per-read snapshot below only lives for one ext3_read() call, so a stream
+ * of small reads re-fetched the same L1/L2 blocks from the device every
+ * time (measured: 4 device reads per 4 KB file read).  Keep a few of them
+ * across calls; readers run in parallel under sdfsd's shared lock, so the
+ * table is mutex-guarded.  Any metadata write drops it. */
+#define EXT3_IND_CACHE 128
+static struct {
+    uint32_t blk;
+    uint32_t ptr[EXT3_MAX_BLOCK_SIZE / sizeof(uint32_t)];
+} _ind_cache[EXT3_IND_CACHE];
+static uint32_t _ind_cache_next;
+static pthread_mutex_t _ind_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void ext3_ind_cache_invalidate(void) {
+    pthread_mutex_lock(&_ind_cache_lock);
+    for(uint32_t i = 0; i < EXT3_IND_CACHE; i++)
+        _ind_cache[i].blk = 0;
+    pthread_mutex_unlock(&_ind_cache_lock);
+}
+
+/* A metadata write only stales its own block's raw copy; dropping the
+ * whole table here made the write-path map walk re-read every indirect
+ * block from the device (measured: ~2 QD1 reads per 4KB written). */
+static void ext3_ind_cache_invalidate_blk(uint32_t blk) {
+    pthread_mutex_lock(&_ind_cache_lock);
+    for(uint32_t i = 0; i < EXT3_IND_CACHE; i++)
+        if(_ind_cache[i].blk == blk)
+            _ind_cache[i].blk = 0;
+    pthread_mutex_unlock(&_ind_cache_lock);
+}
 
 /* guards ext3_commit() against re-entering itself through the
  * auto-commit of ext3_cache_set() while flushing deferred metadata */
@@ -217,6 +252,19 @@ static int32_t ext3_read_blk(ext3_t* ext3, uint32_t blk, char* buf) {
 /* metadata write: journaled (cached until commit), or a plain
  * synchronous write when the filesystem has no journal */
 static int32_t ext3_write_meta_blk(ext3_t* ext3, uint32_t blk, const char* buf) {
+    ext3_ind_cache_invalidate_blk(blk);
+    /* keep the deferred single-indirect copy coherent: every indirect
+     * writer reads through ext3_read_indirect_block (which serves that
+     * copy first), so buf already includes its pending entries.  Without
+     * this, a stale static copy flushed later would erase mappings just
+     * journaled by ext3_leaf_run, orphaning its data blocks.  Do it before
+     * journaling: ext3_cache_set may auto-commit, which flushes the static
+     * copy recursively. */
+    if(blk != 0 && blk == _cached_indirect_blk) {
+        if(buf != (const char*)_cached_indirect_block)
+            memcpy(_cached_indirect_block, buf, ext3_block_size(ext3));
+        _cached_indirect_dirty = 0;
+    }
     if(ext3->journal == NULL)
         return ext3->write_block((int32_t)blk, buf);
     return ext3_cache_set(ext3, blk, buf);
@@ -330,6 +378,56 @@ static int32_t ext3_get_data_block(ext3_t* ext3, EXT3_INODE* node, int32_t lbk, 
     return ext3_map_data_block(ext3, node, lbk, blk, NULL);
 }
 
+/* Resolve lbk to the leaf entry holding its physical block, with *avail set
+ * to how many entries of that same array start there.  Extending a
+ * sequential run then costs one compare per block instead of re-walking the
+ * indirect tree (and its variable-divisor divisions) for every block. */
+static uint32_t* ext3_map_leaf(ext3_t* ext3, EXT3_INODE* node, int32_t lbk,
+        uint32_t* avail, ext3_read_map_t* map) {
+    uint32_t entries = ext3_indirect_entries(ext3);
+    *avail = 0;
+    if(lbk < 0)
+        return NULL;
+    if(lbk < 12) {
+        *avail = 12u - (uint32_t)lbk;
+        return &node->i_block[lbk];
+    }
+
+    uint32_t index = (uint32_t)lbk - 12;
+    uint32_t span = entries;
+    unsigned depth = 1;
+    while(index >= span && depth < 3) {
+        index -= span;
+        span *= entries;
+        depth++;
+    }
+    if(index >= span)
+        return NULL;
+    uint32_t block = node->i_block[11 + depth];
+    uint32_t stride = span / entries;
+    for(unsigned level = depth; level > 0; level--) {
+        if(block == 0)
+            return NULL; /* sparse subtree */
+        unsigned slot = level - 1;
+        uint32_t* pointers = map->pointers[slot];
+        if(map->block[slot] != block) {
+            if(ext3_read_indirect_block(ext3, block, pointers) != 0)
+                return NULL;
+            map->block[slot] = block;
+            if(level > 1)
+                ext3_prefetch_indirect(ext3, pointers, index / stride, entries);
+        }
+        if(level == 1) {
+            *avail = entries - index;
+            return &pointers[index];
+        }
+        block = pointers[index / stride];
+        index %= stride;
+        stride /= entries;
+    }
+    return NULL;
+}
+
 static int32_t ext3_read_inode_block(ext3_t* ext3, EXT3_INODE* node, uint32_t lbk, char* buf) {
     int32_t blk = 0;
     if(ext3_get_data_block(ext3, node, (int32_t)lbk, &blk) != 0 || blk == 0)
@@ -348,7 +446,96 @@ static int32_t ext3_read_indirect_block(ext3_t* ext3, uint32_t blk, uint32_t* bu
         memcpy(buf, _cached_indirect_block, ext3_block_size(ext3));
         return 0;
     }
-    return ext3_read_blk(ext3, blk, (char*)buf);
+    uint32_t bs = ext3_block_size(ext3);
+    pthread_mutex_lock(&_ind_cache_lock);
+    for(uint32_t i = 0; i < EXT3_IND_CACHE; i++) {
+        if(_ind_cache[i].blk == blk) {
+            memcpy(buf, _ind_cache[i].ptr, bs);
+            pthread_mutex_unlock(&_ind_cache_lock);
+            return 0;
+        }
+    }
+    pthread_mutex_unlock(&_ind_cache_lock);
+    if(ext3_read_blk(ext3, blk, (char*)buf) != 0)
+        return -1;
+    pthread_mutex_lock(&_ind_cache_lock);
+    uint32_t slot = _ind_cache_next++ % EXT3_IND_CACHE;
+    _ind_cache[slot].blk = 0;
+    memcpy(_ind_cache[slot].ptr, buf, bs);
+    _ind_cache[slot].blk = blk;
+    pthread_mutex_unlock(&_ind_cache_lock);
+    return 0;
+}
+
+/* A sequential read crosses a leaf indirect block every entries*block_size
+ * bytes, and each crossing was a dependent single-block device read (~130us
+ * of latency, no pipelining).  The parent already names the next leaves, and
+ * a sequentially written file lays them out contiguously, so fetch a window
+ * of them in one batched read instead.  Only worth it when the device can
+ * actually do batched IO. */
+#define EXT3_IND_PREFETCH 8
+static void ext3_prefetch_indirect(ext3_t* ext3, const uint32_t* ptrs,
+        uint32_t idx, uint32_t entries) {
+    if(idx >= entries)
+        return;
+    uint32_t bs = ext3_block_size(ext3);
+    uint32_t blks[EXT3_IND_PREFETCH];
+    uint32_t cnt = 0;
+    if(ext3->read_scatter != NULL) {
+        for(uint32_t i = 0; i < EXT3_IND_PREFETCH && idx + i < entries; i++) {
+            if(ptrs[idx + i] == 0)
+                break;
+            blks[cnt++] = ptrs[idx + i];
+        }
+    }
+    else if(ext3->read_blocks != NULL) {
+        uint32_t first = ptrs[idx];
+        if(first == 0)
+            return;
+        cnt = 1;
+        while(cnt < EXT3_IND_PREFETCH && idx + cnt < entries &&
+                ptrs[idx + cnt] == first + cnt)
+            cnt++;
+        for(uint32_t i = 0; i < cnt; i++)
+            blks[i] = first + i;
+    }
+    else {
+        return;
+    }
+    if(cnt < 2)
+        return;
+    /* never cache a raw copy of a block whose deferred write is still
+     * pending: ext3_read_indirect_block must keep seeing the dirty version */
+    for(uint32_t i = 0; i < cnt; i++)
+        if(blks[i] == _cached_indirect_blk)
+            return;
+    uint32_t have = 0;
+    pthread_mutex_lock(&_ind_cache_lock);
+    for(uint32_t i = 0; i < cnt; i++)
+        for(uint32_t k = 0; k < EXT3_IND_CACHE; k++)
+            if(_ind_cache[k].blk == blks[i]) {
+                have++;
+                break;
+            }
+    pthread_mutex_unlock(&_ind_cache_lock);
+    if(have == cnt)
+        return;
+    char tmp[EXT3_IND_PREFETCH * EXT3_MAX_BLOCK_SIZE];
+    int32_t rc;
+    if(ext3->read_scatter != NULL)
+        rc = ext3->read_scatter(blks, cnt, tmp);
+    else
+        rc = ext3_read_blocks_io(ext3, (int32_t)blks[0], tmp, cnt);
+    if(rc != 0)
+        return;
+    pthread_mutex_lock(&_ind_cache_lock);
+    for(uint32_t i = 0; i < cnt; i++) {
+        uint32_t slot = _ind_cache_next++ % EXT3_IND_CACHE;
+        _ind_cache[slot].blk = 0;
+        memcpy(_ind_cache[slot].ptr, tmp + (size_t)i * bs, bs);
+        _ind_cache[slot].blk = blks[i];
+    }
+    pthread_mutex_unlock(&_ind_cache_lock);
 }
 
 static uint32_t ext3_count_indirect_blocks(ext3_t* ext3, uint32_t blk, int32_t depth) {
@@ -620,6 +807,7 @@ static char* ext3_get_inode_bitmap(ext3_t* ext3, uint32_t blk) {
 }
 
 static uint32_t* ext3_get_cached_indirect_block(ext3_t* ext3, uint32_t blk) {
+    ext3_ind_cache_invalidate();
         if(blk == 0)
                 return NULL;
 
@@ -1045,48 +1233,95 @@ int32_t ext3_read_block(ext3_t* ext3, EXT3_INODE* node, char *buf, int32_t nbyte
     return count_read;
 }
 
-int32_t ext3_read(ext3_t* ext3, EXT3_INODE* node, char *buf, int32_t nbytes, off_t offset) {
+#define EXT3_SG_MAX 64
+
+static int32_t ext3_read_inner(ext3_t* ext3, EXT3_INODE* node, char *buf,
+        uint64_t buf_phys, int32_t nbytes, off_t offset) {
     ext3_read_map_t map;
     memset(map.block, 0, sizeof(map.block));
     char* p = buf;
     int32_t ret = nbytes;
     off_t avil = (off_t)ext3_inode_file_size(node) - offset;
     uint32_t block_size = ext3_block_size(ext3);
+    /* A fragmented file is a handful of extents.  Issuing them one at a time
+     * drains the device pipeline at every boundary, which costs more than
+     * the IO itself, so collect them and read them in one scattered call. */
+    int use_sg = (buf_phys != 0 && ext3->read_runs_phys != NULL);
+    ext3_sg_run_t runs[EXT3_SG_MAX];
+    uint32_t nruns = 0;
+    int32_t queued = 0;
     while(nbytes > 0) {
         if(offset >= (off_t)ext3_inode_file_size(node))
             break;
         if((offset % (off_t)block_size) == 0 && nbytes >= (int32_t)block_size && avil >= (int32_t)block_size) {
             int32_t start_lbk = (int32_t)(offset / (off_t)block_size);
-            int32_t first_blk = 0;
             int32_t full_blocks = (int32_t)(avil / (off_t)block_size);
             int32_t max_blocks = nbytes / (int32_t)block_size;
 
             if(max_blocks > full_blocks)
                 max_blocks = full_blocks;
-            if(max_blocks > 0 && ext3_map_data_block(ext3, node, start_lbk, &first_blk, &map) == 0 &&
-                    first_blk != 0) {
-                int32_t blocks = 1;
-                while(blocks < max_blocks) {
-                    int32_t next_blk = 0;
-                    if(ext3_map_data_block(ext3, node, start_lbk + blocks, &next_blk, &map) != 0)
-                        break;
-                    if(next_blk != (first_blk + blocks))
-                        break;
-                    blocks++;
+            if(max_blocks > 0) {
+                uint32_t avail = 0;
+                uint32_t* leaf = ext3_map_leaf(ext3, node, start_lbk, &avail, &map);
+                if(leaf != NULL && leaf[0] != 0) {
+                    int32_t first_blk = (int32_t)leaf[0];
+                    int32_t blocks = 1;
+                    uint32_t used = 1;
+                    while(blocks < max_blocks) {
+                        if(used >= avail) {
+                            leaf = ext3_map_leaf(ext3, node, start_lbk + blocks,
+                                    &avail, &map);
+                            if(leaf == NULL)
+                                break;
+                            used = 0;
+                        }
+                        if(leaf[used] != (uint32_t)(first_blk + blocks))
+                            break;
+                        used++;
+                        blocks++;
+                    }
+
+                    int32_t rd = blocks * (int32_t)block_size;
+                    int rc = 0;
+                    if(use_sg) {
+                        if(nruns == EXT3_SG_MAX) {
+                            rc = ext3->read_runs_phys(runs, nruns);
+                            nruns = 0;
+                            if(rc != 0)
+                                return ret - nbytes - queued;
+                            queued = 0;
+                        }
+                        runs[nruns].block = (uint32_t)first_blk;
+                        runs[nruns].blocks = (uint32_t)blocks;
+                        runs[nruns].buf_phys = buf_phys + (uint64_t)(p - buf);
+                        nruns++;
+                        queued += rd;
+                    }
+                    else if(buf_phys != 0 && ext3->read_blocks_phys != NULL)
+                        rc = ext3->read_blocks_phys(first_blk, p, (uint32_t)blocks,
+                                buf_phys + (uint64_t)(p - buf));
+                    else
+                        rc = ext3_read_blocks_io(ext3, first_blk, p, (uint32_t)blocks);
+                    if(rc != 0)
+                        return ret - nbytes - queued;
+
+                    nbytes -= rd;
+                    offset += rd;
+                    avil -= rd;
+                    p += rd;
+                    continue;
                 }
-
-                if(ext3_read_blocks_io(ext3, first_blk, p, (uint32_t)blocks) != 0)
-                    return ret - nbytes;
-
-                int32_t rd = blocks * (int32_t)block_size;
-                nbytes -= rd;
-                offset += rd;
-                avil -= rd;
-                p += rd;
-                continue;
             }
         }
 
+        /* sub-block tail: anything queued has to land before it */
+        if(nruns > 0) {
+            int32_t rc = ext3->read_runs_phys(runs, nruns);
+            nruns = 0;
+            if(rc != 0)
+                return ret - nbytes - queued;
+            queued = 0;
+        }
         int32_t rd = ext3_read_block(ext3, node, p, nbytes, offset);
         if(rd <= 0)
             return ret - nbytes;
@@ -1095,7 +1330,18 @@ int32_t ext3_read(ext3_t* ext3, EXT3_INODE* node, char *buf, int32_t nbytes, off
         avil -= rd;
         p += rd;
     }
+    if(nruns > 0 && ext3->read_runs_phys(runs, nruns) != 0)
+        return ret - nbytes - queued;
     return ret - nbytes;
+}
+
+int32_t ext3_read(ext3_t* ext3, EXT3_INODE* node, char *buf, int32_t nbytes, off_t offset) {
+    return ext3_read_inner(ext3, node, buf, 0, nbytes, offset);
+}
+
+int32_t ext3_read_phys(ext3_t* ext3, EXT3_INODE* node, char *buf, uint64_t buf_phys,
+        int32_t nbytes, off_t offset) {
+    return ext3_read_inner(ext3, node, buf, buf_phys, nbytes, offset);
 }
 
 static EXT3_INODE* get_node_by_ino(ext3_t* ext3, uint32_t ino, char* buf) {
@@ -1348,7 +1594,7 @@ static int32_t ext3_ensure_data_block(ext3_t* ext3, EXT3_INODE* node, int32_t lb
             if(ext3_write_meta_blk(ext3, node->i_block[13], (char*)indirect1) != 0)
                 return -1;
         }
-        if(ext3_read_blk(ext3, node->i_block[13], (char*)indirect1) != 0)
+        if(ext3_read_indirect_block(ext3, node->i_block[13], indirect1) != 0)
             return -1;
         if(indirect1[num] == 0) {
             indirect1[num] = ext3_balloc(ext3);
@@ -1361,7 +1607,7 @@ static int32_t ext3_ensure_data_block(ext3_t* ext3, EXT3_INODE* node, int32_t lb
             if(ext3_write_meta_blk(ext3, node->i_block[13], (char*)indirect1) != 0)
                 return -1;
         }
-        if(ext3_read_blk(ext3, indirect1[num], (char*)indirect2) != 0)
+        if(ext3_read_indirect_block(ext3, indirect1[num], indirect2) != 0)
             return -1;
         if(indirect2[pos] == 0) {
             indirect2[pos] = ext3_balloc(ext3);
@@ -1395,7 +1641,7 @@ static int32_t ext3_ensure_data_block(ext3_t* ext3, EXT3_INODE* node, int32_t lb
             if(ext3_write_meta_blk(ext3, node->i_block[14], (char*)indirect1) != 0)
                 return -1;
         }
-        if(ext3_read_blk(ext3, node->i_block[14], (char*)indirect1) != 0)
+        if(ext3_read_indirect_block(ext3, node->i_block[14], indirect1) != 0)
             return -1;
         if(indirect1[num1] == 0) {
             indirect1[num1] = ext3_balloc(ext3);
@@ -1408,7 +1654,7 @@ static int32_t ext3_ensure_data_block(ext3_t* ext3, EXT3_INODE* node, int32_t lb
             if(ext3_write_meta_blk(ext3, node->i_block[14], (char*)indirect1) != 0)
                 return -1;
         }
-        if(ext3_read_blk(ext3, indirect1[num1], (char*)indirect2) != 0)
+        if(ext3_read_indirect_block(ext3, indirect1[num1], indirect2) != 0)
             return -1;
         if(indirect2[num2] == 0) {
             indirect2[num2] = ext3_balloc(ext3);
@@ -1421,7 +1667,7 @@ static int32_t ext3_ensure_data_block(ext3_t* ext3, EXT3_INODE* node, int32_t lb
             if(ext3_write_meta_blk(ext3, indirect1[num1], (char*)indirect2) != 0)
                 return -1;
         }
-        if(ext3_read_blk(ext3, indirect2[num2], (char*)indirect3) != 0)
+        if(ext3_read_indirect_block(ext3, indirect2[num2], indirect3) != 0)
             return -1;
         if(indirect3[pos] == 0) {
             indirect3[pos] = ext3_balloc(ext3);
@@ -1440,7 +1686,163 @@ static int32_t ext3_ensure_data_block(ext3_t* ext3, EXT3_INODE* node, int32_t lb
     return -1;
 }
 
-int32_t ext3_write(ext3_t* ext3, EXT3_INODE* node, const char *data, int32_t nbytes, off_t offset) {
+/* Map the leaf indirect window covering lbk once, allocate any missing
+ * data blocks inside it, and return the longest contiguous physical run
+ * starting at lbk (capped at max_blocks and the leaf boundary).  The old
+ * per-block ensure loop re-read both indirect levels for every 4KB written
+ * (measured: 1.5 ms of ext3 overhead per 1MB chunk, 87% of file write time);
+ * here each level is read once per leaf crossing and the leaf is journaled
+ * once after the batch allocation. */
+static int32_t ext3_leaf_run(ext3_t* ext3, EXT3_INODE* node, int32_t lbk,
+        int32_t max_blocks, int32_t* first_blk) {
+    uint32_t bs = ext3_block_size(ext3);
+    uint32_t entries = ext3_indirect_entries(ext3);
+    uint32_t spb = bs / SECTOR_SIZE;
+    uint32_t l1[EXT3_MAX_BLOCK_SIZE / sizeof(uint32_t)];
+    uint32_t l2[EXT3_MAX_BLOCK_SIZE / sizeof(uint32_t)];
+    uint32_t leaf[EXT3_MAX_BLOCK_SIZE / sizeof(uint32_t)];
+    uint32_t* lf = NULL;
+    uint32_t leaf_blk = 0;
+    int32_t cnt = 0, pos = 0;
+    int dirty = 0;
+
+    if(lbk < 12) {
+        lf = node->i_block;
+        cnt = 12;
+        pos = lbk;
+    }
+    else if(lbk < (int32_t)(entries + 12)) {
+        if(node->i_block[12] == 0) {
+            node->i_block[12] = ext3_balloc(ext3);
+            if(node->i_block[12] == 0)
+                return -1;
+            node->i_blocks += spb;
+            memset(leaf, 0, bs);
+            if(ext3_write_meta_blk(ext3, node->i_block[12], (char*)leaf) != 0)
+                return -1;
+        }
+        leaf_blk = node->i_block[12];
+        if(ext3_read_indirect_block(ext3, leaf_blk, leaf) != 0)
+            return -1;
+        lf = leaf;
+        cnt = (int32_t)entries;
+        pos = lbk - 12;
+    }
+    else if(lbk < (int32_t)(entries * entries + entries + 12)) {
+        int32_t count = lbk - 12 - (int32_t)entries;
+        int32_t num = count / (int32_t)entries;
+        pos = count % (int32_t)entries;
+        if(node->i_block[13] == 0) {
+            node->i_block[13] = ext3_balloc(ext3);
+            if(node->i_block[13] == 0)
+                return -1;
+            node->i_blocks += spb;
+            memset(l1, 0, bs);
+            if(ext3_write_meta_blk(ext3, node->i_block[13], (char*)l1) != 0)
+                return -1;
+        }
+        if(ext3_read_indirect_block(ext3, node->i_block[13], l1) != 0)
+            return -1;
+        if(l1[num] == 0) {
+            l1[num] = ext3_balloc(ext3);
+            if(l1[num] == 0)
+                return -1;
+            node->i_blocks += spb;
+            memset(leaf, 0, bs);
+            if(ext3_write_meta_blk(ext3, l1[num], (char*)leaf) != 0)
+                return -1;
+            if(ext3_write_meta_blk(ext3, node->i_block[13], (char*)l1) != 0)
+                return -1;
+        }
+        leaf_blk = l1[num];
+        if(ext3_read_indirect_block(ext3, leaf_blk, leaf) != 0)
+            return -1;
+        lf = leaf;
+        cnt = (int32_t)entries;
+    }
+    else if(lbk < (int32_t)(entries * entries * entries +
+                entries * entries + entries + 12)) {
+        int32_t count = lbk - 12 - (int32_t)entries -
+            (int32_t)(entries * entries);
+        int32_t num1 = count / (int32_t)(entries * entries);
+        int32_t rem = count % (int32_t)(entries * entries);
+        int32_t num2 = rem / (int32_t)entries;
+        pos = rem % (int32_t)entries;
+        if(node->i_block[14] == 0) {
+            node->i_block[14] = ext3_balloc(ext3);
+            if(node->i_block[14] == 0)
+                return -1;
+            node->i_blocks += spb;
+            memset(l1, 0, bs);
+            if(ext3_write_meta_blk(ext3, node->i_block[14], (char*)l1) != 0)
+                return -1;
+        }
+        if(ext3_read_indirect_block(ext3, node->i_block[14], l1) != 0)
+            return -1;
+        if(l1[num1] == 0) {
+            l1[num1] = ext3_balloc(ext3);
+            if(l1[num1] == 0)
+                return -1;
+            node->i_blocks += spb;
+            memset(l2, 0, bs);
+            if(ext3_write_meta_blk(ext3, l1[num1], (char*)l2) != 0)
+                return -1;
+            if(ext3_write_meta_blk(ext3, node->i_block[14], (char*)l1) != 0)
+                return -1;
+        }
+        if(ext3_read_indirect_block(ext3, l1[num1], l2) != 0)
+            return -1;
+        if(l2[num2] == 0) {
+            l2[num2] = ext3_balloc(ext3);
+            if(l2[num2] == 0)
+                return -1;
+            node->i_blocks += spb;
+            memset(leaf, 0, bs);
+            if(ext3_write_meta_blk(ext3, l2[num2], (char*)leaf) != 0)
+                return -1;
+            if(ext3_write_meta_blk(ext3, l1[num1], (char*)l2) != 0)
+                return -1;
+        }
+        leaf_blk = l2[num2];
+        if(ext3_read_indirect_block(ext3, leaf_blk, leaf) != 0)
+            return -1;
+        lf = leaf;
+        cnt = (int32_t)entries;
+    }
+    else {
+        return -1;
+    }
+
+    int32_t run = 0;
+    int32_t first = 0;
+    while(pos + run < cnt && run < max_blocks) {
+        uint32_t cur = lf[pos + run];
+        if(cur == 0) {
+            /* balloc may auto-commit; lf is a local copy (or the inode
+             * itself), so it stays valid across the commit */
+            cur = ext3_balloc(ext3);
+            if(cur == 0)
+                break;
+            lf[pos + run] = cur;
+            node->i_blocks += spb;
+            dirty = 1;
+        }
+        if(run == 0)
+            first = (int32_t)cur;
+        else if(cur != (uint32_t)(first + run))
+            break;
+        run++;
+    }
+    if(dirty && leaf_blk != 0) {
+        if(ext3_write_meta_blk(ext3, leaf_blk, (char*)lf) != 0)
+            return -1;
+    }
+    *first_blk = first;
+    return run;
+}
+
+static int32_t ext3_write_inner(ext3_t* ext3, EXT3_INODE* node,
+        const char *data, uint64_t buf_phys, int32_t nbytes, off_t offset) {
     static char buf[EXT3_MAX_BLOCK_SIZE];
     const char *cq = data;
     char *cp;
@@ -1454,21 +1856,21 @@ int32_t ext3_write(ext3_t* ext3, EXT3_INODE* node, const char *data, int32_t nby
 
         if(start_byte == 0 && nbytes >= (int32_t)block_size) {
             int32_t max_blocks = nbytes / (int32_t)block_size;
-            int32_t run_blocks = 0;
             int32_t first_blk = 0;
+            int32_t run_blocks = ext3_leaf_run(ext3, node, lbk, max_blocks,
+                    &first_blk);
 
-            while(run_blocks < max_blocks) {
-                int32_t cur_blk = 0;
-                if(ext3_ensure_data_block(ext3, node, lbk + run_blocks, &cur_blk, NULL) != 0)
-                    break;
-                if(run_blocks == 0)
-                    first_blk = cur_blk;
-                else if(cur_blk != (first_blk + run_blocks))
-                    break;
-                run_blocks++;
+            int wrc = -1;
+            if(run_blocks > 0) {
+                if(buf_phys != 0 && ext3->write_blocks_phys != NULL)
+                    wrc = ext3->write_blocks_phys(first_blk, cq,
+                            (uint32_t)run_blocks,
+                            buf_phys + (uint64_t)(cq - data));
+                else
+                    wrc = ext3_write_blocks_io(ext3, first_blk, cq,
+                            (uint32_t)run_blocks);
             }
-
-            if(run_blocks > 0 && ext3_write_blocks_io(ext3, first_blk, cq, (uint32_t)run_blocks) == 0) {
+            if(run_blocks > 0 && wrc == 0) {
                 int32_t wrote = run_blocks * (int32_t)block_size;
                 nbytes_copy += wrote;
                 nbytes -= wrote;
@@ -1479,6 +1881,10 @@ int32_t ext3_write(ext3_t* ext3, EXT3_INODE* node, const char *data, int32_t nby
                 continue;
             }
 
+            /* zero-copy sources have no kernel VA here: a sub-block tail
+             * cannot be read-modify-written, stop at the full-block boundary */
+            if(buf_phys != 0)
+                return nbytes_copy;
             if(ext3_ensure_data_block(ext3, node, lbk, &blk, NULL) != 0)
                 return nbytes_copy;
             if(ext3_write_data_blk(ext3, (uint32_t)blk, cq) != 0)
@@ -1492,6 +1898,8 @@ int32_t ext3_write(ext3_t* ext3, EXT3_INODE* node, const char *data, int32_t nby
         }
         else {
             int32_t fresh = 0;
+            if(buf_phys != 0)
+                return nbytes_copy;
             if(ext3_ensure_data_block(ext3, node, lbk, &blk, &fresh) != 0)
                 return nbytes_copy;
             /* A freshly allocated block may still hold stale data from a
@@ -1536,6 +1944,18 @@ int32_t ext3_write(ext3_t* ext3, EXT3_INODE* node, const char *data, int32_t nby
         }
     }
     return nbytes_copy;
+}
+
+int32_t ext3_write(ext3_t* ext3, EXT3_INODE* node, const char *data, int32_t nbytes, off_t offset) {
+    return ext3_write_inner(ext3, node, data, 0, nbytes, offset);
+}
+
+/* Zero-copy write: data lives in a caller DMA buffer at buf_phys; full-block
+ * runs go straight to the device via write_blocks_phys, no bounce copy.
+ * Sub-block tails are not handled (return short); callers align large writes. */
+int32_t ext3_write_phys(ext3_t* ext3, EXT3_INODE* node, const char *data,
+        uint64_t buf_phys, int32_t nbytes, off_t offset) {
+    return ext3_write_inner(ext3, node, data, buf_phys, nbytes, offset);
 }
 
 static uint32_t ext3_search(ext3_t* ext3, EXT3_INODE *ip, const char *name, EXT3_DIR_T* dirp) {
@@ -1828,11 +2248,11 @@ static int32_t ext3_jbd_map(void* ctx, uint32_t jblock, uint32_t* fs_block) {
         int32_t pos = count % (int32_t)entries_per_block;
         if(node->i_block[13] == 0)
             return -1;
-        if(ext3_read_blk(ext3, node->i_block[13], (char*)ptr_buf) != 0)
+        if(ext3_read_indirect_block(ext3, node->i_block[13], ptr_buf) != 0)
             return -1;
         if(ptr_buf[num] == 0)
             return -1;
-        if(ext3_read_blk(ext3, ptr_buf[num], (char*)ptr_buf) != 0)
+        if(ext3_read_indirect_block(ext3, ptr_buf[num], ptr_buf) != 0)
             return -1;
         blk = ptr_buf[pos];
     }
@@ -1846,15 +2266,15 @@ static int32_t ext3_jbd_map(void* ctx, uint32_t jblock, uint32_t* fs_block) {
         int32_t pos = rem % (int32_t)entries_per_block;
         if(node->i_block[14] == 0)
             return -1;
-        if(ext3_read_blk(ext3, node->i_block[14], (char*)ptr_buf) != 0)
+        if(ext3_read_indirect_block(ext3, node->i_block[14], ptr_buf) != 0)
             return -1;
         if(ptr_buf[num1] == 0)
             return -1;
-        if(ext3_read_blk(ext3, ptr_buf[num1], (char*)ptr_buf) != 0)
+        if(ext3_read_indirect_block(ext3, ptr_buf[num1], ptr_buf) != 0)
             return -1;
         if(ptr_buf[num2] == 0)
             return -1;
-        if(ext3_read_blk(ext3, ptr_buf[num2], (char*)ptr_buf) != 0)
+        if(ext3_read_indirect_block(ext3, ptr_buf[num2], ptr_buf) != 0)
             return -1;
         blk = ptr_buf[pos];
     }
@@ -1868,10 +2288,11 @@ static int32_t ext3_jbd_map(void* ctx, uint32_t jblock, uint32_t* fs_block) {
     return 0;
 }
 
-/* load the journal, replay it, then record the mount state.  On any
- * failure the journal is torn down again and the caller treats the
- * filesystem as unmountable (EXT3_ERR_JOURNAL). */
-static int32_t ext3_setup_journal(ext3_t* ext3, uint32_t now) {
+/* load the journal and replay committed transactions to their home
+ * locations, then reload the super block and group descriptors (replay
+ * may have restored newer copies).  On any failure the journal is torn
+ * down again and the caller decides whether the fs is still readable. */
+static int32_t ext3_journal_replay(ext3_t* ext3) {
     uint32_t inum = ext3->super.s_journal_inum;
     char buf[EXT3_MAX_BLOCK_SIZE];
 
@@ -1951,6 +2372,21 @@ static int32_t ext3_setup_journal(ext3_t* ext3, uint32_t now) {
     if(limit > 1024)
         limit = 1024;
     ext3->journal_txn_limit = limit;
+    return 0;
+
+failed:
+    jbd_free(ext3->journal);
+    free(ext3->journal);
+    ext3->journal = NULL;
+    return -1;
+}
+
+/* load the journal, replay it, then record the mount state.  On any
+ * failure the caller treats the filesystem as unmountable
+ * (EXT3_ERR_JOURNAL). */
+static int32_t ext3_setup_journal(ext3_t* ext3, uint32_t now) {
+    if(ext3_journal_replay(ext3) != 0)
+        return -1;
 
     /* record the mount: journal replayed, fs mounted (not clean yet).
      * ext3_commit makes it durable, so a crash right after this point
@@ -1960,15 +2396,13 @@ static int32_t ext3_setup_journal(ext3_t* ext3, uint32_t now) {
     ext3->super.s_state &= (uint16_t)~EXT2_VALID_FS;
     ext3->super.s_feature_incompat |= EXT3_FEATURE_INCOMPAT_RECOVER;
     ext3->dirty_super = 1;
-    if(ext3_commit(ext3) != 0)
-        goto failed;
+    if(ext3_commit(ext3) != 0) {
+        jbd_free(ext3->journal);
+        free(ext3->journal);
+        ext3->journal = NULL;
+        return -1;
+    }
     return 0;
-
-failed:
-    jbd_free(ext3->journal);
-    free(ext3->journal);
-    ext3->journal = NULL;
-    return -1;
 }
 
 /* write every cached (committed) block back to its home location and
@@ -2002,6 +2436,7 @@ int32_t ext3_commit(ext3_t* ext3) {
 
     if(ext3->readonly)
         return 0;
+
 
     /* ext2 compatible mode: no journal, the deferred metadata writes
      * just go straight home (identical to the old ext2 library) */
@@ -2186,6 +2621,16 @@ int32_t ext3_init_ro_ex2(ext3_t* ext3, read_block_func_t read_block, read_blocks
         flush_func_t flush, uint32_t buffer_size) {
     return ext3_init_mode_ex2(ext3, read_block, read_blocks, write_block, write_blocks,
             flush, buffer_size, 1);
+}
+
+int32_t ext3_recover_ro(ext3_t* ext3) {
+    if(ext3 == NULL)
+        return -1;
+    if(ext3->journal != NULL)
+        return 0;
+    if((ext3->super.s_feature_compat & EXT3_FEATURE_COMPAT_HAS_JOURNAL) == 0)
+        return 0;
+    return ext3_journal_replay(ext3);
 }
 
 int32_t ext3_probe(read_block_func_t read_block) {

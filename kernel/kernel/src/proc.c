@@ -27,12 +27,73 @@
 
 static proc_t **_task_table;//[_kernel_config.max_task_num];
 
-typedef struct {
-    page_dir_entry_t pde[PAGE_DIR_NUM];
-} proc_vm_t;
+/*
+ * Address spaces are allocated on demand: each PROC's root table is its own
+ * physically-contiguous run (kalloc_contig) claimed at creation and returned
+ * at funeral - no boot-time pool reservation.
+ *
+ * The ASID (TLB tag) comes from this tiny fixed id bitmap instead of a pool
+ * slot index. Only aarch64 acts on ASIDs; when the ids run out, asid 0 routes
+ * the switch through the full local TLB-flush path (correct, just slower),
+ * so there is no hard cap on live address spaces.
+ */
+#define ASID_SLOTS 128
+static uint32_t _asid_used[ASID_SLOTS / 32];
 
-static proc_vm_t *_proc_vm = NULL;
-static uint8_t  *_proc_vm_mark = NULL;
+static uint32_t asid_alloc(void) {
+    for(uint32_t i = 0; i < ASID_SLOTS / 32; i++) {
+        uint32_t free_bits = ~_asid_used[i];
+        if(free_bits == 0)
+            continue;
+        for(uint32_t b = 0; b < 32; b++) {
+            if(free_bits & (1u << b)) {
+                _asid_used[i] |= 1u << b;
+                return i * 32 + b + 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void asid_free(uint32_t asid) {
+    if(asid == 0 || asid > ASID_SLOTS)
+        return;
+    _asid_used[(asid - 1) / 32] &= ~(1u << ((asid - 1) % 32));
+}
+
+/* Root-table run: the ARM32 16KB L1 must be physically contiguous AND
+ * aligned to its own size for TTBR; kalloc_contig only guarantees page
+ * alignment, so claim alignment-slack pages and align inside the run.
+ * Other archs have PAGE_DIR_SIZE == PAGE_SIZE: one page suffices. */
+static page_dir_entry_t* vm_root_alloc(ewokos_addr_t* run_out, uint32_t* pages_out) {
+    uint32_t root_pages = ALIGN_UP(PAGE_DIR_SIZE, PAGE_SIZE) / PAGE_SIZE;
+    uint32_t run_pages = root_pages;
+    if(PAGE_DIR_SIZE > PAGE_SIZE)
+        run_pages += PAGE_DIR_SIZE / PAGE_SIZE - 1;
+    /* A single-page root is a page-table page: take it from the dedicated
+     * pool so it never lands inside a contiguity-critical reserve range
+     * (kalloc_contig scans from the bottom of RAM, reserves included).
+     * ARM32's 16KB L1 needs a contiguous aligned run - keep kalloc_contig. */
+    void* run;
+    if(run_pages == 1)
+        run = kalloc_page_table();
+    else
+        run = kalloc_contig(run_pages, 0, 0);
+    if(run == NULL)
+        return NULL;
+    *run_out = (ewokos_addr_t)run;
+    *pages_out = run_pages;
+    return (page_dir_entry_t*)P2V(ALIGN_UP(V2P((ewokos_addr_t)run), PAGE_DIR_SIZE));
+}
+
+static void vm_root_free(ewokos_addr_t run, uint32_t pages) {
+    if(run != 0) {
+        if(pages == 1)
+            kfree_page_table((void*)run);
+        else
+            kfree_contig((void*)run, pages);
+    }
+}
 
 static queue_t _ready_queue[CPU_MAX_CORES];
 static queue_t _interrupt_timeout_queue;
@@ -77,6 +138,22 @@ __attribute__((weak)) ewokos_addr_t arch_proc_tls_base_read(void) {
 
 __attribute__((weak)) void arch_proc_tls_base_write(ewokos_addr_t v) {
 	(void)v;
+}
+
+__attribute__((weak)) void arch_proc_thread_tls_reset(context_t* ctx) {
+	(void)ctx;
+}
+
+__attribute__((weak)) bool arch_proc_heap_shrink_enabled(void) {
+	return true;
+}
+
+__attribute__((weak)) bool arch_proc_heap_release_enabled(void) {
+	return true;
+}
+
+__attribute__((weak)) void arch_proc_idle_init(proc_t* proc) {
+	(void)proc;
 }
 
 __attribute__((weak)) void arch_mark_pte_noexec(page_dir_entry_t* vm, ewokos_addr_t vaddr) {
@@ -273,37 +350,12 @@ int32_t procs_init(void) {
     _run_window_start_usec = proc_account_now_usec();
     int32_t i;
 
-    uint32_t size = PAGE_DIR_SIZE + (_kernel_config.max_proc_num*sizeof(proc_vm_t));
-    ewokos_addr_t pde = 0;
-    if(PAGE_DIR_SIZE > PAGE_SIZE) {
-        /* A root table spanning several pages (ARM32 short-descriptor L1:
-         * 16KB = 4 pages) is walked by the MMU through its PHYSICAL base in
-         * TTBR, so it must be physically contiguous and aligned to its own
-         * size. The page-backed kmalloc window is only virtually contiguous
-         * (km_expand backs it page by page from the LIFO free list), so take
-         * the pool as one physically-contiguous direct-map run instead. */
-        pde = (ewokos_addr_t)kalloc_contig(ALIGN_UP(size, PAGE_SIZE) / PAGE_SIZE, 0, 0);
-        if(pde != 0)
-            pde = P2V(ALIGN_UP(V2P(pde), PAGE_DIR_SIZE));
-    }
-    else {
-        pde = ALIGN_UP((ewokos_addr_t)kmalloc(size), PAGE_DIR_SIZE);
-    }
-    if(pde == 0) {
-        printf("Panic: VMM process page dir entry table alloc failed (%d MB)!\n", size/1024/1024);
-        return -1;
-    }
-
-    _proc_vm = (proc_vm_t*)pde;
-
-    size = _kernel_config.max_proc_num;
-    _proc_vm_mark = (uint8_t*)kmalloc(size);
-    for (i = 0; i < _kernel_config.max_proc_num; i++) {
-        _proc_vm_mark[i] = 0;
-    }
-
-    size = _kernel_config.max_task_num*sizeof(proc_t*);
+    uint32_t size = _kernel_config.max_task_num*sizeof(proc_t*);
     _task_table = (proc_t**)kmalloc(size);
+    /* never write through a failed allocation: kernel.c halts on the
+       non-zero return instead of taking the NULL deref below */
+    if(_task_table == NULL)
+        return -1;
     for (i = 0; i < _kernel_config.max_task_num; i++) {
         _task_table[i] = NULL;
     }
@@ -408,7 +460,12 @@ proc_t* proc_get(int32_t pid) {
     if(_task_table == NULL || pid < 0 || pid >= _kernel_config.max_task_num)
         return NULL;
 
-    proc_t* p = _task_table[pid];
+    /* Acquire pairs with the release stores that publish/unpublish a slot
+     * (proc_create / proc_funeral / the reapers): a reader that sees a live
+     * pointer also sees everything initialized before the publication, and
+     * the pointed-to proc_t survives at least one grace period after the
+     * slot goes NULL (call_rcu in proc_free_struct). */
+    proc_t* p = rcu_dereference(_task_table[pid]);
     /* Slots are NULL before creation and after proc_funeral(). */
     if(p == NULL || p->info.state == UNUSED || p->info.state == ZOMBIE)
         return NULL;
@@ -417,7 +474,7 @@ proc_t* proc_get(int32_t pid) {
 
 proc_t* proc_get_by_uuid(uint32_t uuid) {
     for (uint32_t i = 0; i < _kernel_config.max_task_num; i++) {
-        proc_t* proc = _task_table[i];
+        proc_t* proc = rcu_dereference(_task_table[i]);
         if(proc == NULL || proc->info.uuid != uuid)
             continue;
         if(proc->info.state == UNUSED || proc->info.state == ZOMBIE)
@@ -673,79 +730,28 @@ static void unmap_stack(proc_t* proc, ewokos_addr_t* stacks, ewokos_addr_t base,
         flush_tlb_nosweep();
 }
 
+/*
+ * Thread stacks are plain kmalloc_vm blocks: the kernel allocator claims
+ * pages from general RAM and maps them into the owner's vm inside the
+ * KMALLOC_VM window. No per-process reserved VA region, no slot table and
+ * no per-proc thread cap - every stack is allocated and reclaimed
+ * independently, and exhaustion simply fails the allocation.
+ */
 ewokos_addr_t thread_stack_alloc(proc_t* proc) {
-    uint32_t i;
-    if(proc->space->thread_stacks == NULL) {
-        proc->space->thread_stacks = (thread_stack_t*)kmalloc(_kernel_config.max_task_per_proc*sizeof(thread_stack_t));
-        if(proc->space->thread_stacks == NULL)
-            return 0;
-        memset(proc->space->thread_stacks, 0, _kernel_config.max_task_per_proc*sizeof(thread_stack_t));
-    }
-
-    for(i=0; i<_kernel_config.max_task_per_proc; i++) {
-        if(proc->space->thread_stacks[i].base == 0)
-            break;
-    }
-
-    if(i >= _kernel_config.max_task_per_proc) {
-        printf("thread stack alloc failed(pid %d)!\n", proc->info.pid);
+    ewokos_addr_t base = (ewokos_addr_t)kmalloc_vm(proc->space->vm,
+            THREAD_STACK_PAGES*PAGE_SIZE);
+    if(base == 0)
         return 0;
-    }
-
-    ewokos_addr_t base = USER_STACK_TOP - STACK_PAGES*PAGE_SIZE - THREAD_STACK_PAGES*PAGE_SIZE*(i+1);
-    uint32_t pages = THREAD_STACK_PAGES;
-    if(proc->space->thread_stacks[i].stacks == NULL) 
-        proc->space->thread_stacks[i].stacks = kmalloc(THREAD_STACK_PAGES*sizeof(void*));
-    if(proc->space->thread_stacks[i].stacks == NULL)
-        return 0;
-#ifdef __aarch64__
-    const uint32_t initial_pages = 4U;
-#else
-    const uint32_t initial_pages = THREAD_STACK_PAGES;
-#endif
-    if(map_stack(proc, proc->space->thread_stacks[i].stacks,
-                base, pages, initial_pages) != 0) {
-        kfree(proc->space->thread_stacks[i].stacks);
-        proc->space->thread_stacks[i].stacks = NULL;
-        return 0;
-    }
-    proc->space->thread_stacks[i].base = base;
+    for(uint32_t i = 0; i < THREAD_STACK_PAGES; i++)
+        arch_mark_stack_pte_noexec(proc->space->vm, base + PAGE_SIZE*i);
+    flush_tlb_nosweep();
     return base;
 }
 
 void thread_stack_free(proc_t* proc, ewokos_addr_t base) {
-    uint32_t i;
-    if(base == 0 || proc->space == NULL || proc->space->thread_stacks == NULL)
+    if(base == 0 || proc->space == NULL)
         return;
-    for(i=0; i<_kernel_config.max_task_per_proc; i++) {
-        if(proc->space->thread_stacks[i].base == base)
-            break;
-    }
-    if(i >= _kernel_config.max_task_per_proc) 
-        return;
-    unmap_stack(proc, proc->space->thread_stacks[i].stacks, base, THREAD_STACK_PAGES);
-    proc->space->thread_stacks[i].base = 0;
-    if(proc->space->thread_stacks[i].stacks != NULL)  {
-        kfree(proc->space->thread_stacks[i].stacks);
-        proc->space->thread_stacks[i].stacks = NULL;
-    }
-}
-
-/*
- * True when the proc's space still has a free thread stack slot (or none
- * allocated yet). Used by multi_task IPC to block requesters instead of
- * letting them spin when every slot is occupied.
- */
-bool proc_thread_stack_available(proc_t* proc) {
-    if(proc == NULL || proc->space == NULL)
-        return false;
-    if(proc->space->thread_stacks == NULL)
-        return true;
-    for(uint32_t i = 0; i < _kernel_config.max_task_per_proc; i++) {
-        if(proc->space->thread_stacks[i].base == 0)
-            return true;
-    }
-    return false;
+    kfree_vm(proc->space->vm, (void*)base);
 }
 
 /*
@@ -802,6 +808,8 @@ static void proc_shrink_mem(proc_t* proc, int32_t page_num) {
 int32_t proc_release_mem(proc_t* proc, ewokos_addr_t addr, ewokos_addr_t size) {
     if(proc == NULL || proc->space == NULL || proc->space->vm == NULL)
         return -1;
+    if(!arch_proc_heap_release_enabled())
+        return 0;
     if(size == 0)
         return 0;
 
@@ -917,22 +925,10 @@ static int32_t proc_expand_mem(proc_t *proc, int32_t page_num) {
     return res;
 }
 
-static int32_t get_free_pde(void) {
-    for(int32_t i=0; i<_kernel_config.max_proc_num; i++) {
-        if(_proc_vm_mark[i] == 0) {
-            _proc_vm_mark[i] = 1;
-            return i;
-        }
-    }
-    return -1;
-}
-
 void proc_space_activate(proc_space_t* space) {
-    /* The proc root-table pool (_proc_vm) is kmalloc memory and may live in
-     * the page-backed main window ABOVE the direct map, where the linear
-     * V2P() formula yields a bogus physical address - loading it into TTBR
-     * kills the kernel half instantly. Walk the kernel tables instead;
-     * resolve_phy_address handles direct-map and window VAs alike. */
+    /* Root tables are kalloc_contig direct-map runs, but resolve through the
+     * kernel tables anyway: resolve_phy_address handles any kernel VA, so
+     * loading TTBR can never pick up a bogus linear V2P() result. */
     set_translation_table_base_asid(
             resolve_phy_address(_kernel_info.kernel_vm, (ewokos_addr_t)space->vm),
             proc_space_asid(space));
@@ -940,24 +936,28 @@ void proc_space_activate(proc_space_t* space) {
 
 
 static int32_t proc_init_space(proc_t* proc) {
-    int32_t pde_index = get_free_pde();
-    if(pde_index < 0) {
+    ewokos_addr_t run = 0;
+    uint32_t run_pages = 0;
+    page_dir_entry_t *vm = vm_root_alloc(&run, &run_pages);
+    if(vm == NULL) {
         return -1;
     }
 
     proc->space = (proc_space_t*)kmalloc(sizeof(proc_space_t));
     if(proc->space == NULL) {
-        _proc_vm_mark[pde_index] = 0;
+        vm_root_free(run, run_pages);
         return -1;
     }
-    page_dir_entry_t *vm = _proc_vm[pde_index].pde;
     set_vm(vm);
     memset(proc->space, 0, sizeof(proc_space_t));
 
-    proc->space->pde_index = pde_index;
+    proc->space->asid = asid_alloc();
     proc->space->vm = vm;
+    proc->space->vm_run = run;
+    proc->space->vm_run_pages = run_pages;
     /* fresh owner of this ASID: nothing from the previous holder may linger */
-    flush_tlb_asid(proc_space_asid(proc->space));
+    if(proc->space->asid != 0)
+        flush_tlb_asid(proc->space->asid);
     proc->space->heap_size = 0;
     proc->space->heap_used = 0;
     proto_init(&proc->space->signal.saved_ipc_res.data);
@@ -1137,6 +1137,7 @@ static void proc_interrupt_timeout(proc_t* proc) {
     intr->data = 0;
     intr->interrupt = 0;
 
+    interrupt_abort_pending(proc, interrupt);
     if(interrupt_registered(interrupt)) {
         irq_enable_arch(interrupt);
     }
@@ -1370,6 +1371,10 @@ void proc_switch(context_t* ctx, proc_t* to, bool quick){
     }
 
 proc_switch_done:
+
+    /* Context switch is a quiescent state: the outgoing context is fully
+     * saved and no RCU read section spans the switch (kernel/rcu.h). */
+    rcu_qs_report();
 
     if(cproc != to && cproc != NULL &&
             cproc->info.state != UNUSED &&
@@ -1614,7 +1619,8 @@ static void proc_wakeup_waiting(int32_t pid) {
 }
 
 static inline void proc_update_vsyscall(proc_t* proc) {
-    if(_kernel_info.vsyscall_info == NULL || proc == NULL || proc->info.pid < 0)
+    if(_kernel_info.vsyscall_info == NULL || proc == NULL || proc->info.pid < 0 ||
+            proc->info.pid >= (int32_t)_kernel_config.max_task_num)
         return;
 
     _kernel_info.vsyscall_info->proc_info[proc->info.pid].father_pid = proc->info.father_pid;
@@ -1679,8 +1685,9 @@ static void proc_terminate(context_t* ctx, proc_t* proc) {
                     p->wait_owner_pid = -1;
                 /*terminate forked from this proc*/
                 if(p->info.father_pid == proc->info.pid) { //terminate forked children, skip reloaded ones
-                    if(p->info.type == TASK_TYPE_PROC)
+                    if(p->info.type == TASK_TYPE_PROC) {
                         proc_signal_send(ctx, p, SYS_SIG_STOP, false);
+                    }
                     else
                         /*
                          * Terminate a child THREAD with proc_terminate, NOT
@@ -1826,9 +1833,9 @@ static void proc_funeral_dump_space(const char* stage, proc_space_t* space) {
         return;
     }
 
-    printf("proc_funeral[%s]: pde_index=%d refs=%d heap=%x malloc=%x shm0=%d\n",
+    printf("proc_funeral[%s]: asid=%d refs=%d heap=%x malloc=%x shm0=%d\n",
             stage,
-            space->pde_index,
+            space->asid,
             space->refs,
             space->heap_size,
             space->malloc_base,
@@ -1857,10 +1864,22 @@ static void proc_wake_thread_stack_waiters(proc_space_t* space) {
 /*
  * The task is gone from the task table. Its proc_t stays behind while the
  * core proc has not taken the task's events yet; kev_pop() frees it then.
+ * Either way the final kfree rides an RCU grace period: a lockless reader
+ * that loaded the slot before it went NULL may still be dereferencing it.
  */
+static void proc_rcu_free(rcu_head_t* head) {
+    proc_t* proc = (proc_t*)((char*)head - offsetof(proc_t, rcu));
+    kfree(proc);
+}
+
+static void proc_space_rcu_free(rcu_head_t* head) {
+    proc_space_t* space = (proc_space_t*)((char*)head - offsetof(proc_space_t, rcu));
+    kfree(space);
+}
+
 static inline void proc_free_struct(proc_t* proc) {
     if(!kev_proc_keep(proc))
-        kfree(proc);
+        call_rcu(&proc->rcu, proc_rcu_free);
 }
 
 void proc_funeral(proc_t* proc) {
@@ -1873,7 +1892,7 @@ void proc_funeral(proc_t* proc) {
     space = proc->space;
     if(space == NULL) {
         proc_funeral_dump_target("space-null", cproc, proc);
-        _task_table[proc->info.pid] = NULL;
+        rcu_assign_pointer(_task_table[proc->info.pid], NULL);
         proc_free_struct(proc);
         return;
     }
@@ -1889,16 +1908,15 @@ void proc_funeral(proc_t* proc) {
     if(space->vm == NULL) {
         proc_funeral_dump_target("vm-null", cproc, proc);
         proc_funeral_dump_space("vm-null", space);
-        _task_table[proc->info.pid] = NULL;
+        rcu_assign_pointer(_task_table[proc->info.pid], NULL);
         proc_free_struct(proc);
         return;
     }
 
-    if(proc->info.type == TASK_TYPE_PROC &&
-            space->pde_index >= _kernel_config.max_proc_num) {
-        proc_funeral_dump_target("pde-bad", cproc, proc);
-        proc_funeral_dump_space("pde-bad", space);
-        _task_table[proc->info.pid] = NULL;
+    if(proc->info.type == TASK_TYPE_PROC && space->vm == NULL) {
+        proc_funeral_dump_target("vm-null", cproc, proc);
+        proc_funeral_dump_space("vm-null", space);
+        rcu_assign_pointer(_task_table[proc->info.pid], NULL);
         proc_free_struct(proc);
         return;
     }
@@ -1910,17 +1928,6 @@ void proc_funeral(proc_t* proc) {
     proc_free_user_stack(proc);
 
     if(proc->info.type == TASK_TYPE_PROC) {
-        //free small_stack
-        if (space->interrupt.stack != 0) {
-            thread_stack_free(proc, space->interrupt.stack);
-        }
-        if (space->signal.stack != 0) {
-            thread_stack_free(proc, space->signal.stack);
-        }
-        if (space->ipc_server.stack != 0) {
-            thread_stack_free(proc, space->ipc_server.stack);
-        }
-
         /*free proc heap*/
         proc_shrink_mem(proc, space->heap_size / PAGE_SIZE);
 
@@ -1933,6 +1940,16 @@ void proc_funeral(proc_t* proc) {
 #if DL_WINDOW_SLOTS > 0
         dl_window_release(space);
 #endif
+
+        /*
+         * Release every kmalloc_vm block still mapped into this space:
+         * the interrupt/signal/ipc handler stacks and the fork-inherited
+         * thread stack copy (proc_clone_thread_stack). Live threads were
+         * terminated above and freed their own stacks, so nothing here is
+         * still in use. Must run before free_page_tables(), which frees
+         * the tables but not the pages they point at.
+         */
+        kmalloc_vm_release(space->vm);
 
         /*unmap share mems*/
         proc_unmap_shms(proc);
@@ -1958,23 +1975,17 @@ void proc_funeral(proc_t* proc) {
 
         proc_space_activate(cproc->space);
         /*
-         * The ASID goes back to the pool with the pde slot below; drop any
+         * The ASID goes back to the id allocator below; drop any
          * walk-cache/TLB entry still tagged with it before the table pages
-         * are freed and reused, so the next owner of this slot never
+         * are freed and reused, so the next owner of this id never
          * resolves through them.
          */
-        flush_tlb_asid(proc_space_asid(space));
+        if(space->asid != 0)
+            flush_tlb_asid(space->asid);
         free_page_tables(space->vm);
+        vm_root_free(space->vm_run, space->vm_run_pages);
+        asid_free(space->asid);
 
-        if(_proc_vm_mark == NULL) {
-            proc_funeral_dump_target("mark-null", cproc, proc);
-        }
-        else {
-            _proc_vm_mark[space->pde_index] = 0;
-        }
-
-        if(space->thread_stacks != NULL)
-            kfree(space->thread_stacks);
         if(space->ipc_server.pool != NULL)
             kfree(space->ipc_server.pool);
         proto_release(&proc->ipc_res.data);
@@ -1984,19 +1995,19 @@ void proc_funeral(proc_t* proc) {
         proc_ipc_res_snapshot_release(&space->ipc_server.saved_ipc_res);
         proc_ipc_res_snapshot_release(&space->interrupt.saved_ipc_res);
         proto_release(&space->interrupt.ipc_res.data);
-        kfree(space);
+        /* Same grace period as the proc_t itself: a lockless reader holding
+         * an old proc pointer may still walk proc->space. */
+        call_rcu(&space->rcu, proc_space_rcu_free);
         proc->space = NULL;
     }
     else {
         /*
          * Threads share their owner's space. Return the per-thread stack
-         * slot (ipc pool workers, pthreads) here or every terminated
-         * thread leaks its slot and pages for the lifetime of the owner:
-         * once max_task_per_proc slots are gone the owner can never
-         * create threads (or take an interrupt, whose handler stack also
-         * comes from this pool) again. Paths that already released the
-         * stack cleared thread_stack_base, so this is a no-op for them.
-         * The space's vm is still the active translation table.
+         * (ipc pool workers, pthreads) here or every terminated thread
+         * leaks its kmalloc_vm block and pages for the lifetime of the
+         * owner. Paths that already released the stack cleared
+         * thread_stack_base, so this is a no-op for them. The space's vm
+         * is still the active translation table.
          */
         if(proc->thread_stack_base != 0) {
             thread_stack_free(proc, proc->thread_stack_base);
@@ -2024,7 +2035,7 @@ void proc_funeral(proc_t* proc) {
 
     /* drop every capability before the slot leaves the task table */
     cap_cnode_init(&proc->cnode);
-    _task_table[proc->info.pid] = NULL;
+    rcu_assign_pointer(_task_table[proc->info.pid], NULL);
     proc_free_struct(proc);
 }
 
@@ -2057,7 +2068,7 @@ static proc_t* proc_take_zombie_by_pid(int32_t pid) {
     proc_lock_enter();
     proc = _task_table[pid];
     if(proc_can_reap_locked(proc)) {
-        _task_table[pid] = NULL;
+        rcu_assign_pointer(_task_table[pid], NULL);
     }
     else {
         proc = NULL;
@@ -2084,7 +2095,7 @@ static proc_t* proc_take_next_zombie(bool force) {
                 continue;
         }
         proc = candidate;
-        _task_table[i] = NULL;
+        rcu_assign_pointer(_task_table[i], NULL);
         break;
     }
     proc_lock_leave();
@@ -2106,6 +2117,9 @@ void proc_zombie_funeral(bool force) {
     while((proc = proc_take_next_zombie(force)) != NULL) {
         proc_funeral(proc);
     }
+    /* Drive deferred frees (proc_t/space) once every core has passed a
+     * quiescent state; also kicks tickless cores lagging behind. */
+    rcu_advance();
 }
 
 static inline void proc_kick_ready_core(proc_t* proc) {
@@ -2115,6 +2129,7 @@ static inline void proc_kick_ready_core(proc_t* proc) {
     if(_cpu_cores[proc->info.core].actived &&
             proc->info.core != get_core_id()) {
         _cpu_cores[proc->info.core].need_resched = 1;
+        __sync_synchronize();
         ipi_send(proc->info.core);
     }
 #else
@@ -2186,7 +2201,14 @@ void* proc_malloc(proc_t* proc, int64_t size) {
         return (void*)proc->space->malloc_base;
 
     if(shrink != 0) {
-        //printf("kproc shrink pages: %d, size: %d\n", pages, size);
+        if(!arch_proc_heap_shrink_enabled())
+            return (void *)proc->space->malloc_base;
+        ewokos_addr_t max_pages = (proc->space->heap_size -
+                                   proc->space->malloc_base) / PAGE_SIZE;
+        if(pages > max_pages)
+            pages = max_pages;
+        if(pages == 0)
+            return (void *)proc->space->malloc_base;
         proc_shrink_mem(proc, (int32_t)pages);
     }
     else {
@@ -2224,42 +2246,50 @@ void proc_free(proc_t* proc) {
     }
 }
 
-static inline uint32_t core_task_count_locked(uint32_t core) {
-    uint32_t count = 0;
+static inline void core_load_locked(uint32_t core, const proc_t* self,
+        uint32_t* same_space_out, uint32_t* runnable_out, uint32_t* total_out) {
+    uint32_t same_space = 0;
+    uint32_t runnable = 0;
+    uint32_t total = 0;
+    bool track_space = (self != NULL && self->info.type == TASK_TYPE_THREAD &&
+            self->space != NULL);
 
     for(uint32_t i = 0; i < _kernel_config.max_task_num; i++) {
         proc_t* task = _task_table[i];
-        if(task == NULL || task->info.state == UNUSED || task->info.state == ZOMBIE)
+        if(task == NULL || task == self ||
+                task->info.state == UNUSED || task->info.state == ZOMBIE)
             continue;
         if(task->is_core_idle_proc || task->info.core != core)
             continue;
-        count++;
+        total++;
+        if(task->info.state == CREATED || task->info.state == READY ||
+                task->info.state == RUNNING)
+            runnable++;
+        if(track_space && task->space == self->space)
+            same_space++;
     }
-    return count;
+    *same_space_out = same_space;
+    *runnable_out = runnable;
+    *total_out = total;
 }
 
 static inline uint32_t core_fetch(proc_t* proc) {
     if(_sys_info.cores == 1 || proc->info.uid < 0)
         return 0;
 
-    //fetch the next core.
-    /*uint32_t ret = _use_core_id++; 
-    if(_use_core_id >= _sys_info.cores) 
-        _use_core_id = 1;
-    return ret;
-    */
-
     /*
-     * Pick the least loaded active core first, then use idle time as a
-     * tie-breaker.  Relying on idle time alone can collapse a burst of
-     * thread creations onto the same core because the accounting window has
-     * not yet reflected the freshly attached tasks.
+     * Spread sibling threads of the same process 1-per-core across active
+     * non-AI cores first (skipping cores reserved in core_ai_mask), then
+     * prefer the core with the fewest runnable tasks, fewest total tasks,
+     * and highest idle time.
      */
     uint32_t start = _use_core_id;
     if(start >= _sys_info.cores)
         start = 0;
 
     uint32_t ret = 0;
+    uint32_t best_same = 0xffffffffU;
+    uint32_t best_runnable = 0xffffffffU;
     uint32_t best_tasks = 0xffffffffU;
     uint32_t best_idle = 0;
     bool found = false;
@@ -2271,6 +2301,8 @@ static inline uint32_t core_fetch(proc_t* proc) {
         uint32_t i = (start + off) % _sys_info.cores;
         if(!_cpu_cores[i].actived || _cpu_cores[i].idle_proc == NULL)
             continue;
+        if((_sys_info.core_ai_mask & (1U << i)) != 0U)
+            continue;
 
         if(_cpu_cores[i].idle_proc->info.state == CREATED) {
             _use_core_id = (i + 1) % _sys_info.cores;
@@ -2278,11 +2310,22 @@ static inline uint32_t core_fetch(proc_t* proc) {
             return i;
         }
 
-        uint32_t task_count = core_task_count_locked(i);
+        uint32_t same_space = 0;
+        uint32_t runnable = 0;
+        uint32_t task_count = 0;
+        core_load_locked(i, proc, &same_space, &runnable, &task_count);
         uint32_t idle_usec = _cpu_cores[i].idle_proc->info.run_usec;
-        if(!found || task_count < best_tasks ||
-                (task_count == best_tasks && idle_usec > best_idle)) {
+        bool better = !found ||
+                (same_space < best_same) ||
+                (same_space == best_same && runnable < best_runnable) ||
+                (same_space == best_same && runnable == best_runnable &&
+                        task_count < best_tasks) ||
+                (same_space == best_same && runnable == best_runnable &&
+                        task_count == best_tasks && idle_usec > best_idle);
+        if(better) {
             ret = i;
+            best_same = same_space;
+            best_runnable = runnable;
             best_tasks = task_count;
             best_idle = idle_usec;
             found = true;
@@ -2295,6 +2338,122 @@ static inline uint32_t core_fetch(proc_t* proc) {
 
     _use_core_id = (ret + 1) % _sys_info.cores;
     return ret;
+}
+
+static int32_t core_fetch_domain_locked(proc_t* proc, bool want_ai) {
+    uint32_t ret = 0;
+    uint32_t best_same = 0xffffffffU;
+    uint32_t best_runnable = 0xffffffffU;
+    uint32_t best_tasks = 0xffffffffU;
+    uint32_t best_idle = 0;
+    bool found = false;
+
+    proc_refresh_runtime_stats_internal(true, false, proc_account_now_usec());
+
+    for(uint32_t i = 0; i < _sys_info.cores; i++) {
+        if(!_cpu_cores[i].actived || _cpu_cores[i].idle_proc == NULL)
+            continue;
+        bool is_ai = ((_sys_info.core_ai_mask & (1U << i)) != 0U);
+        if(is_ai != want_ai)
+            continue;
+
+        uint32_t same_space = 0;
+        uint32_t runnable = 0;
+        uint32_t task_count = 0;
+        core_load_locked(i, proc, &same_space, &runnable, &task_count);
+        uint32_t idle_usec = _cpu_cores[i].idle_proc->info.run_usec;
+        bool better = !found ||
+                (same_space < best_same) ||
+                (same_space == best_same && runnable < best_runnable) ||
+                (same_space == best_same && runnable == best_runnable &&
+                        task_count < best_tasks) ||
+                (same_space == best_same && runnable == best_runnable &&
+                        task_count == best_tasks && idle_usec > best_idle);
+        if(better) {
+            ret = i;
+            best_same = same_space;
+            best_runnable = runnable;
+            best_tasks = task_count;
+            best_idle = idle_usec;
+            found = true;
+        }
+    }
+    return found ? (int32_t)ret : -1;
+}
+
+void proc_bind_core(context_t* ctx, int32_t target) {
+    proc_lock_enter();
+    proc_t* cproc = get_current_proc();
+    if(cproc == NULL || cproc->is_core_idle_proc) {
+        ctx->gpr[0] = (ewokos_addr_t)-1;
+        proc_lock_leave();
+        return;
+    }
+    if(cproc->info.type == TASK_TYPE_PROC && cproc->space != NULL &&
+            (cproc->space->interrupt.state == INTR_STATE_WORKING ||
+             cproc->space->signal.working ||
+             cproc->space->ipc_server.working)) {
+        ctx->gpr[0] = (ewokos_addr_t)-1;
+        proc_lock_leave();
+        return;
+    }
+
+    int32_t dst = -1;
+    if(target == -1) {
+        dst = core_fetch_domain_locked(cproc, true);
+    } else if(target == -2) {
+        dst = core_fetch_domain_locked(cproc, false);
+    } else if(target >= 0 && (uint32_t)target < _sys_info.cores &&
+            _cpu_cores[target].actived && _cpu_cores[target].idle_proc != NULL) {
+        dst = target;
+    }
+
+    if(dst < 0) {
+        ctx->gpr[0] = (ewokos_addr_t)-1;
+        proc_lock_leave();
+        return;
+    }
+
+    uint32_t cur_core = get_core_id();
+    if((uint32_t)dst == cur_core) {
+        cproc->info.core = cur_core;
+        ctx->gpr[0] = (ewokos_addr_t)cur_core;
+        proc_lock_leave();
+        return;
+    }
+
+    /* Record syscall return value before freezing cproc->ctx for migration. */
+    ctx->gpr[0] = (ewokos_addr_t)(uint32_t)dst;
+    memcpy(&cproc->ctx, ctx, sizeof(context_t));
+#ifndef PROC_TLS_BASE_DISABLE
+    cproc->tls_base = arch_proc_tls_base_read();
+#endif
+#ifdef ARCH_FPU_STATE_SIZE
+    arch_fpu_save(cproc->ctx.fpu);
+#ifdef RISCV_FPU_RVV_CTX
+    if(((_sys_info.core_ai_mask >> cur_core) & 1U) !=
+            ((_sys_info.core_ai_mask >> (uint32_t)dst) & 1U)) {
+        /* Crossing heterogeneous RVV domains (X100 VLEN=256 <-> A100 VLEN=1024):
+         * drop saved RVV registers and reset sstatus.VS to INITIAL so the
+         * destination core never restores mismatched-VLEN vector state. */
+        uint64_t fpu_flags = 0;
+        memcpy(&fpu_flags, cproc->ctx.fpu, sizeof(fpu_flags));
+        fpu_flags &= ~2ULL;
+        memcpy(cproc->ctx.fpu, &fpu_flags, sizeof(fpu_flags));
+        cproc->ctx.sstatus = (cproc->ctx.sstatus & ~0x0600UL) | 0x0200UL;
+    }
+#endif
+#endif
+
+    proc_queue_remove_all(cproc);
+    set_current_proc(NULL);
+    cproc->info.core = (uint32_t)dst;
+    cproc->info.state = READY;
+    queue_link(&_ready_queue[(uint32_t)dst], &cproc->ready_item, cproc);
+    proc_lock_leave();
+
+    proc_kick_ready_core(cproc);
+    schedule(ctx);
 }
 
 static inline void core_attach(proc_t* proc) {
@@ -2333,9 +2492,6 @@ proc_t *proc_create(int32_t type, proc_t* parent) {
         if(at >= _kernel_config.max_task_num)
             at = at % _kernel_config.max_task_num;
         if (_task_table[at] == NULL && !kev_pid_reserved(at)) {
-            _task_table[at] = (proc_t*)kmalloc(sizeof(proc_t));
-            if(_task_table[at] == NULL) /* kmalloc exhausted */
-                return NULL;
             index = at;
             break;
         }
@@ -2345,7 +2501,16 @@ proc_t *proc_create(int32_t type, proc_t* parent) {
     }
     _last_create_pid = index+1;
 
-    proc_t *proc = _task_table[index];
+    /*
+     * Build off-table and publish the slot with a release store only once
+     * fully initialized: a lockless proc_get() must never see a half-built
+     * proc_t (the old code stored the raw kmalloc pointer into the slot
+     * before the memset). Failure paths therefore free locally and leave
+     * the slot untouched.
+     */
+    proc_t *proc = (proc_t*)kmalloc(sizeof(proc_t));
+    if(proc == NULL) /* kmalloc exhausted */
+        return NULL;
     memset(proc, 0, sizeof(proc_t));
 #ifdef ARCH_FPU_STATE_SIZE
     /*
@@ -2391,7 +2556,6 @@ proc_t *proc_create(int32_t type, proc_t* parent) {
 
     if(type == TASK_TYPE_PROC) {
         if(proc_init_space(proc) != 0) {
-            _task_table[index] = NULL;
             kfree(proc);
             return NULL;
         }
@@ -2399,18 +2563,8 @@ proc_t *proc_create(int32_t type, proc_t* parent) {
     else {
         /* a thread lives in its creator's address space: no creator, no thread */
         if(parent == NULL || parent->space == NULL) {
-            _task_table[index] = NULL;
             kfree(proc);
             return NULL;
-        }
-        if(parent->space->thread_stacks == NULL) {
-            parent->space->thread_stacks = (thread_stack_t*)kmalloc(_kernel_config.max_task_per_proc*sizeof(thread_stack_t));
-            if(parent->space->thread_stacks == NULL) {
-                _task_table[index] = NULL;
-                kfree(proc);
-                return NULL;
-            }
-            memset(parent->space->thread_stacks, 0, _kernel_config.max_task_per_proc*sizeof(thread_stack_t));
         }
         proc->space = parent->space;
         proc->space->refs++;
@@ -2425,9 +2579,11 @@ proc_t *proc_create(int32_t type, proc_t* parent) {
 
     if(proc_init_user_stack(proc) != 0) {
         if(type == TASK_TYPE_PROC) {
-            flush_tlb_asid(proc_space_asid(proc->space));
+            if(proc->space->asid != 0)
+                flush_tlb_asid(proc->space->asid);
             free_page_tables(proc->space->vm);
-            _proc_vm_mark[proc->space->pde_index] = 0;
+            vm_root_free(proc->space->vm_run, proc->space->vm_run_pages);
+            asid_free(proc->space->asid);
             kfree(proc->space);
         }
         else {
@@ -2435,7 +2591,6 @@ proc_t *proc_create(int32_t type, proc_t* parent) {
         }
         proto_release(&proc->ipc_res.data);
         cap_cnode_init(&proc->cnode);
-        _task_table[index] = NULL;
         kfree(proc);
         return NULL;
     }
@@ -2443,6 +2598,8 @@ proc_t *proc_create(int32_t type, proc_t* parent) {
     CONTEXT_INIT(proc->ctx);
 
     proc_update_vsyscall(proc);
+    /* Fully built: publish. Pairs with the acquire load in proc_get(). */
+    rcu_assign_pointer(_task_table[index], proc);
     return proc;
 }
 
@@ -2566,14 +2723,16 @@ static elf_seg_t* proc_elf_parse(const uint8_t* image, uint32_t size,
     if(segs == NULL)
         return NULL;
 
+    uint32_t nseg = 0;
     for(i = 0; i < phnum; i++) {
         const uint8_t* ph = image + (uint32_t)phoff + i * phsize;
         uint64_t vaddr, memsz, filesz, offset, span;
-        uint32_t flags;
+        uint32_t flags, type;
 
         if(is32) {
             struct elf_program_header p;
             memcpy(&p, ph, sizeof(p));
+            type = p.type;
             vaddr = p.vaddr;
             memsz = p.memsz;
             filesz = p.filesz;
@@ -2583,12 +2742,20 @@ static elf_seg_t* proc_elf_parse(const uint8_t* image, uint32_t size,
         else {
             struct elf64_program_header p;
             memcpy(&p, ph, sizeof(p));
+            type = p.type;
             vaddr = p.vaddr;
             memsz = p.memsz;
             filesz = p.filesz;
             offset = p.off;
             flags = p.flags;
         }
+
+        /* Only PT_LOAD describes memory to map.  Treating the metadata
+         * headers as segments is not harmless: PT_GNU_STACK carries
+         * vaddr 0 with PF_W, which would drag rw_heap_base down to 0 and
+         * make the COW / lazy-backing range cover the read-only text. */
+        if(type != ELF_PT_LOAD)
+            continue;
 
         /* file bytes that are not in the image are not loaded */
         if(offset >= size) {
@@ -2611,14 +2778,19 @@ static elf_seg_t* proc_elf_parse(const uint8_t* image, uint32_t size,
             return NULL;
         }
 
-        segs[i].vaddr = (ewokos_addr_t)vaddr;
-        segs[i].span = (ewokos_addr_t)span;
-        segs[i].filesz = (ewokos_addr_t)filesz;
-        segs[i].offset = (uint32_t)offset;
-        segs[i].flags = flags;
+        segs[nseg].vaddr = (ewokos_addr_t)vaddr;
+        segs[nseg].span = (ewokos_addr_t)span;
+        segs[nseg].filesz = (ewokos_addr_t)filesz;
+        segs[nseg].offset = (uint32_t)offset;
+        segs[nseg].flags = flags;
+        nseg++;
     }
 
-    *seg_num = phnum;
+    if(nseg == 0) {
+        kfree(segs);
+        return NULL;
+    }
+    *seg_num = nseg;
     *entry = (ewokos_addr_t)ph_entry;
     return segs;
 }
@@ -2702,9 +2874,8 @@ int32_t proc_load_elf(proc_t *proc, const char* cmd, int32_t shm_id, uint32_t si
     /* Map the shm containing the ELF image directly - no memcpy needed */
     bool was_attached = proc_shm_attached(proc, shm_id);
     uint8_t* proc_image = (uint8_t*)shm_proc_map(proc, shm_id);
-    if(proc_image == NULL) {
+    if(proc_image == NULL)
         return -1;
-    }
 
     /*
      * size is the caller's claim. Every offset below is checked against it,
@@ -2735,6 +2906,16 @@ int32_t proc_load_elf(proc_t *proc, const char* cmd, int32_t shm_id, uint32_t si
 #if DL_WINDOW_SLOTS > 0
     dl_window_release(proc->space);
 #endif
+    /*
+     * A child forked from a thread ran on the inherited stack copy until
+     * now; the new image starts on the main stack, so release the copy.
+     * Syscalls run on the kernel SVC stack, never on this user stack.
+     * Handler stacks stay: they are reused by the new image.
+     */
+    if(proc->space->fork_stack_base != 0) {
+        thread_stack_free(proc, proc->space->fork_stack_base);
+        proc->space->fork_stack_base = 0;
+    }
 
     int32_t res = 0;
     for (i = 0; i < prog_header_count && res == 0; i++) {
@@ -3262,6 +3443,34 @@ static inline void proc_page_clone(proc_t* to, ewokos_addr_t to_addr, proc_t* fr
     memcpy(to_ptr, from_ptr, PAGE_SIZE);
 }
 
+/*
+ * fork() called from an IPC worker thread (a driver's loop_step_threaded
+ * poll spawning a helper, e.g. usbhostd mounting a hotplugged MSC stick):
+ * the child is a new PROC, so proc_init_user_stack() mapped only the main
+ * stack at USER_STACK_TOP - STACK_PAGES*PAGE_SIZE. The context the child
+ * inherits still points into the CALLING THREAD's stack region, which is
+ * mapped in the parent's shared space but nowhere in the child. Clone
+ * that kmalloc_vm block at the same VA in the child so the page copy
+ * below lands and the child can resume long enough to exec.
+ */
+static int32_t proc_clone_thread_stack(proc_t* child, proc_t* parent) {
+    ewokos_addr_t base = parent->thread_stack_base;
+
+    if(base == 0)
+        return -1;
+    if(child->space->fork_stack_base == base)
+        return 0;
+    if(child->space->fork_stack_base != 0)
+        return -1; /* a different region already owns the inherited slot */
+    if(kmalloc_vm_clone(child->space->vm, parent->space->vm, (void*)base) == NULL)
+        return -1;
+    for(uint32_t i = 0; i < THREAD_STACK_PAGES; i++)
+        arch_mark_stack_pte_noexec(child->space->vm, base + PAGE_SIZE*i);
+    flush_tlb_nosweep();
+    child->space->fork_stack_base = base;
+    return 0;
+}
+
 static int32_t proc_clone(proc_t* child, proc_t* parent) {
     uint32_t pages = parent->space->heap_size / PAGE_SIZE;
     if((parent->space->heap_size % PAGE_SIZE) != 0)
@@ -3317,7 +3526,14 @@ static int32_t proc_clone(proc_t* child, proc_t* parent) {
     // translate an unmapped address and can collapse to P2V(0).
     int32_t i;
     ewokos_addr_t user_stack_base = proc_get_user_stack_base(parent);
-    for(i=0; i<STACK_PAGES; i++) {
+    uint32_t stack_pages = proc_get_user_stack_pages(parent);
+    if(parent->info.type == TASK_TYPE_THREAD &&
+            proc_clone_thread_stack(child, parent) != 0) {
+        printf("panic: kfork cannot map thread stack base=0x%llx for child(%d)\n",
+                (unsigned long long)user_stack_base, child->info.pid);
+        return -1;
+    }
+    for(i=0; i<(int32_t)stack_pages; i++) {
         ewokos_addr_t vaddr = user_stack_base + PAGE_SIZE*i;
         proc_page_clone(child, vaddr, parent, vaddr);
     }
@@ -3392,6 +3608,10 @@ proc_t* kfork_raw(context_t* ctx, int32_t type, proc_t* parent) {
     }
     else {
         child->ctx.sp = ALIGN_DOWN(child->thread_stack_base + THREAD_STACK_PAGES*PAGE_SIZE, EWOK_STACK_ALIGN) - EWOK_STACK_INIT_BIAS;
+        /* A thread starts with fresh thread_locals: drop the creator's TLS base
+         * the context copy carried in, so it cannot free the parent's block. */
+        child->tls_base = 0;
+        arch_proc_thread_tls_reset(&child->ctx);
     }
     return child;
 }
@@ -3399,7 +3619,7 @@ proc_t* kfork_raw(context_t* ctx, int32_t type, proc_t* parent) {
 proc_t* kfork(context_t* ctx, int32_t type) {
     proc_t* cproc = get_current_proc();
     proc_t* child = kfork_raw(ctx, type, cproc);
-    /* task table, thread stack slots or memory exhausted: the call fails */
+    /* task table or stack memory exhausted: the call fails */
     if(child == NULL)
         return NULL;
     core_attach(child);
@@ -4266,6 +4486,7 @@ proc_t* kfork_core_halt(uint32_t core) {
     child->info.core = core;
     _cpu_cores[core].idle_proc = child;
     child->is_core_idle_proc = true;
+    arch_proc_idle_init(child);
 
     return child;
 }

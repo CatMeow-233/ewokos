@@ -77,6 +77,10 @@ ifeq ($(ARCH), aarch64)
 	OS_IMG = kernel8.img
 	OS_ELF = kernel8.elf
 	QEMU_CMD = qemu-system-aarch64
+	QEMU_EFI_FIRMWARE ?= $(firstword $(wildcard \
+		/opt/homebrew/share/qemu/edk2-aarch64-code.fd \
+		/usr/local/share/qemu/edk2-aarch64-code.fd \
+		/usr/share/qemu/edk2-aarch64-code.fd))
 	# The virt BSP hardcodes 8 GB of physical RAM (bsp/hw_info_arch.c) and only
 	# clamps it to MAX_USABLE_MEM_SIZE, so the size the kernel actually maps is
 	# MAX_USABLE_MEM_SIZE -- NOT whatever QEMU's -m provides.  Derive it from
@@ -89,7 +93,7 @@ ifeq ($(ARCH), aarch64)
 	# mapping, so guest DMA buffers must stay cacheable too: a Non-cacheable
 	# guest alias never sees used-ring writes left dirty in host CPU caches
 	# under KVM (userspace virtio would time out on every request).
-	ARCH_CFLAGS = -Wa,-march=armv8-a -DVIRT_GICV3 -DMAX_USABLE_MEM_SIZE='($(QEMU_MEM)ull*MB)' -DPTE_ATTR_SYS_DMA=PTE_ATTR_WRBACK
+	ARCH_CFLAGS = -Wa,-march=armv8-a -DVIRT_GICV3 -DMAX_USABLE_MEM_SIZE='($(QEMU_MEM)ull*MB)' -DPTE_ATTR_SYS_DMA=PTE_ATTR_WRBACK -I../include
 	ifeq ($(PAGE_SIZE),64k)
 		QEMU_RUN_ACCEL ?= tcg
 		QEMU_RUN_CPU ?= cortex-a72
@@ -109,22 +113,39 @@ ifeq ($(ARCH), aarch64)
 	# the BSP's HVC CPU_ON would trap to an uninstalled EL2 vector.
 	QEMU_RUN_FLAGS = -M $(QEMU_MACHINE),highmem=on,gic-version=3,accel=$(QEMU_RUN_ACCEL) -cpu $(QEMU_RUN_CPU) -m $(QEMU_MEM) \
 		-serial mon:stdio -nographic
+	# GUI: guest serial goes through a unix-socket chardev, NOT mon:stdio.
+	# With -serial mon:stdio a terminal that stops draining (Ctrl-S flow
+	# control, frozen/scrolled terminal app) blocks QEMU's main-loop chardev
+	# write and freezes the whole guest mid-boot (sshd up, lighttpd never
+	# starts).  A socket chardev is non-blocking: a stalled/absent client only
+	# drops output, the guest keeps running.  The run targets attach the
+	# terminal to the socket with nc -U so tty0 stays interactive; every byte
+	# is also logged to $(QEMU_SERIAL_LOG), and the HMP monitor lives on
+	# $(QEMU_MONITOR_SOCK) (attach: nc -U $(QEMU_MONITOR_SOCK)).
 	QEMU_GUI_FLAGS = -M $(QEMU_MACHINE),highmem=on,gic-version=3,accel=$(QEMU_GUI_ACCEL) -cpu $(QEMU_GUI_CPU) -m $(QEMU_MEM) \
-		-serial mon:stdio -device ramfb \
+		-chardev socket,id=ser0,path=$(QEMU_SERIAL_SOCK),server=on,wait=off,logfile=$(QEMU_SERIAL_LOG) \
+		-serial chardev:ser0 -monitor unix:$(QEMU_MONITOR_SOCK),server=on,wait=off -device ramfb \
 		-display $(QEMU_GUI_DISPLAY)
 else
 	OS_IMG = kernel7.img
 	OS_ELF = kernel7.elf
 	QEMU_CMD = qemu-system-arm
 	QEMU_RUN_FLAGS = -M $(QEMU_MACHINE) -cpu cortex-a15 -m 1024 -serial mon:stdio -nographic
-	QEMU_GUI_FLAGS = -M $(QEMU_MACHINE) -cpu cortex-a15 -m 1024 -serial mon:stdio -device ramfb \
+	QEMU_GUI_FLAGS = -M $(QEMU_MACHINE) -cpu cortex-a15 -m 1024 \
+		-chardev socket,id=ser0,path=$(QEMU_SERIAL_SOCK),server=on,wait=off,logfile=$(QEMU_SERIAL_LOG) \
+		-serial chardev:ser0 -monitor unix:$(QEMU_MONITOR_SOCK),server=on,wait=off -device ramfb \
 		-display $(QEMU_GUI_DISPLAY)
 	ARCH_CFLAGS = -march=armv7ve -DEWOKOS_MACHINE_VIRT_ARM32
 endif
 
+# Cores QEMU backs. The kernel BSP reads the actual count at boot via PSCI
+# AFFINITY_INFO (get_cpu_cores), so QEMU_SMP needs no kernel rebuild: the
+# same kernel8.img boots any -smp. Default 4 keeps the hvf guest light;
+# raise it (e.g. QEMU_SMP=16) to exercise multi-row xcores legends.
+QEMU_SMP ?= 4
 ifeq ($(SMP), yes)
-	QEMU_RUN_FLAGS += -smp 4
-	QEMU_GUI_FLAGS += -smp 4
+	QEMU_RUN_FLAGS += -smp $(QEMU_SMP)
+	QEMU_GUI_FLAGS += -smp $(QEMU_SMP)
 endif
 
 EWOKOS_ROOT_DIR = ../..
@@ -136,12 +157,18 @@ QEMU_GUI_DISPLAY = cocoa,zoom-to-fit=on,zoom-interpolation=on
 endif
 
 QEMU_AUDIO_ENABLE ?= yes
+# Guest serial sinks for the GUI targets (see QEMU_GUI_FLAGS note above).
+QEMU_SERIAL_LOG ?= serial_gui_$(ARCH).log
+QEMU_SERIAL_SOCK ?= qemu_serial_$(ARCH).sock
+QEMU_MONITOR_SOCK ?= qemu_monitor_$(ARCH).sock
 # Persist rootfs writes by default so ext2 changes made in the guest survive
 # reboot. Use `make ... QEMU_SNAPSHOT=yes` when a disposable session is needed.
 QEMU_SNAPSHOT ?= no
 QEMU_AUDIO_ID ?= audio0
 QEMU_AUDIO_ARGS = -audiodev $(QEMU_AUDIODEV),id=$(QEMU_AUDIO_ID)
-QEMU_HOSTFWD ?= hostfwd=tcp:127.0.0.1:2222-:22
+# Default forwards: ssh (2222->22) plus lighttpd HTTP/HTTPS (8080->80,
+# 8443->443) so the guest web server is reachable from the host browser.
+QEMU_HOSTFWD ?= hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:8080-:80,hostfwd=tcp:127.0.0.1:8443-:443
 ifeq ($(strip $(QEMU_HOSTFWD)),)
 QEMU_NETDEV ?= user,id=net0
 else
@@ -167,34 +194,93 @@ endif
 include make.bsp
 include $(EWOKOS_ROOT_DIR)/kernel/platform/${ARCH}/make.rule
 
-ifeq ($(ARCH),arm)
-QEMU_ARGS += -kernel $(OS_ELF)
-else
-QEMU_ARGS += -kernel $(OS_IMG)
-endif
+QEMU_SNAPSHOT_ARGS =
+QEMU_ESP_MODE = rw
 ifeq ($(QEMU_SNAPSHOT),yes)
-QEMU_ARGS += -snapshot
+QEMU_SNAPSHOT_ARGS = -snapshot
+QEMU_ESP_MODE = ro
 endif
-QEMU_ARGS += -drive file=$(FINAL_SYS_DIR)/root_$(ARCH).img,format=raw,id=blk0,if=none -device virtio-blk-device,drive=blk0
-QEMU_ARGS += -netdev $(QEMU_NETDEV) -device $(QEMU_NET_DEVICE)
-QEMU_ARGS += -fsdev local,id=fsdev0,path=$(HOME),security_model=none -device virtio-9p-device,fsdev=fsdev0,mount_tag=hostshare
+QEMU_STORAGE_ARGS = -drive file=$(FINAL_SYS_DIR)/root_$(ARCH).img,format=raw,id=blk0,if=none -device virtio-blk-device,drive=blk0
+QEMU_COMMON_ARGS = -netdev $(QEMU_NETDEV) -device $(QEMU_NET_DEVICE)
+QEMU_COMMON_ARGS += -fsdev local,id=fsdev0,path=$(HOME),security_model=none -device virtio-9p-device,fsdev=fsdev0,mount_tag=hostshare
 
-QEMU_GUI_ARGS = $(QEMU_ARGS) -device virtio-tablet-device -device virtio-keyboard-device
+ifeq ($(ARCH),arm)
+QEMU_DIRECT_ARGS = -kernel $(OS_ELF) $(QEMU_SNAPSHOT_ARGS) $(QEMU_STORAGE_ARGS) $(QEMU_COMMON_ARGS)
+else
+QEMU_DIRECT_ARGS = -kernel $(OS_IMG) $(QEMU_SNAPSHOT_ARGS) $(QEMU_STORAGE_ARGS) $(QEMU_COMMON_ARGS)
+QEMU_EFI_ARGS = -bios $(QEMU_EFI_FIRMWARE) $(QEMU_SNAPSHOT_ARGS) $(QEMU_STORAGE_ARGS) \
+	-device qemu-xhci \
+	-drive file=fat:$(QEMU_ESP_MODE):../efi/build/esp,format=raw,id=esp0,if=none \
+	-device usb-storage,drive=esp0 $(QEMU_COMMON_ARGS)
+endif
+QEMU_ARGS = $(QEMU_DIRECT_ARGS)
+
+QEMU_GUI_DIRECT_ARGS = $(QEMU_DIRECT_ARGS) -device virtio-tablet-device -device virtio-keyboard-device
+QEMU_GUI_EFI_ARGS = $(QEMU_EFI_ARGS) -device virtio-tablet-device -device virtio-keyboard-device
 ifeq ($(QEMU_AUDIO_ENABLE),yes)
-QEMU_GUI_ARGS += $(QEMU_AUDIO_ARGS) -device virtio-sound-device,audiodev=$(QEMU_AUDIO_ID)
+QEMU_GUI_DIRECT_ARGS += $(QEMU_AUDIO_ARGS) -device virtio-sound-device,audiodev=$(QEMU_AUDIO_ID)
+QEMU_GUI_EFI_ARGS += $(QEMU_AUDIO_ARGS) -device virtio-sound-device,audiodev=$(QEMU_AUDIO_ID)
 endif
 
 asm:
 	$(OBJDUMP) -D $(BUILD_DIR)/$(OS_ELF) > $(BUILD_DIR)/kernel.asm
 
-run: 
-	$(QEMU_CMD) $(QEMU_GUI_FLAGS) $(QEMU_GUI_ARGS) $(QEMU_STDERR_FILTER)
+efi: $(OS_IMG)
+	$(MAKE) -C ../efi
+
+run: run-gui
 
 run-headless:
 	$(QEMU_CMD) $(QEMU_RUN_FLAGS) $(QEMU_ARGS) $(QEMU_STDERR_FILTER)
 
+# Launch QEMU in the background, then attach this terminal to the guest
+# serial socket so tty0 is interactive right here (guest echoes, host echo
+# off).  Ctrl-C stops the whole VM (isig stays on); the trap restores the
+# terminal even on abnormal exit.  opost+onlcr stay ON: the guest emits bare
+# LF, so the host must map LF->CRLF or the boot log staircases across the
+# screen (QEMU's old mon:stdio kept OPOST on for the same reason).
+# Serial is always logged to $(QEMU_SERIAL_LOG); HMP monitor:
+# nc -U $(QEMU_MONITOR_SOCK).
 run-gui:
-	$(QEMU_CMD) $(QEMU_GUI_FLAGS) $(QEMU_GUI_ARGS) $(QEMU_STDERR_FILTER)
+	@if [ -S $(QEMU_SERIAL_SOCK) ] && [ -n "$$(lsof -t $(QEMU_SERIAL_SOCK) 2>/dev/null)" ]; then \
+		echo "a VM is already running on $(QEMU_SERIAL_SOCK); stop it first (or rm the stale socket)"; \
+		exit 1; \
+	fi
+	@rm -f $(QEMU_SERIAL_SOCK) $(QEMU_MONITOR_SOCK)
+	@$(QEMU_CMD) $(QEMU_GUI_FLAGS) $(QEMU_GUI_DIRECT_ARGS) $(QEMU_STDERR_FILTER) & QPID=$$!; \
+	trap 'stty sane 2>/dev/null' INT EXIT; \
+	for i in $$(seq 1 100); do [ -S $(QEMU_SERIAL_SOCK) ] && break; sleep 0.1; done; \
+	if [ ! -S $(QEMU_SERIAL_SOCK) ]; then \
+		echo "QEMU failed to start (no $(QEMU_SERIAL_SOCK))"; kill $$QPID 2>/dev/null; exit 1; \
+	fi; \
+	echo "tty0 attached, Ctrl-C stops the VM; serial log: $(QEMU_SERIAL_LOG); monitor: nc -U $(QEMU_MONITOR_SOCK)"; \
+	stty raw -echo isig opost onlcr 2>/dev/null; \
+	nc -U $(QEMU_SERIAL_SOCK); \
+	stty sane 2>/dev/null; \
+	kill $$QPID 2>/dev/null; wait $$QPID 2>/dev/null; true
+
+run-gui-efi: efi
+	$(QEMU_CMD) $(QEMU_GUI_FLAGS) $(QEMU_GUI_EFI_ARGS) $(QEMU_STDERR_FILTER)
+
+run-efi: efi
+	@if [ -z "$(QEMU_EFI_FIRMWARE)" ] || [ ! -f "$(QEMU_EFI_FIRMWARE)" ]; then \
+		echo "ERROR: AArch64 EDK2 firmware not found; set QEMU_EFI_FIRMWARE=/path/to/edk2-aarch64-code.fd"; \
+		exit 1; \
+	fi
+	$(QEMU_CMD) $(QEMU_GUI_FLAGS) $(QEMU_EFI_ARGS) $(QEMU_STDERR_FILTER)
+
+run-headless-efi: efi
+	@if [ -z "$(QEMU_EFI_FIRMWARE)" ] || [ ! -f "$(QEMU_EFI_FIRMWARE)" ]; then \
+		echo "ERROR: AArch64 EDK2 firmware not found; set QEMU_EFI_FIRMWARE=/path/to/edk2-aarch64-code.fd"; \
+		exit 1; \
+	fi
+	$(QEMU_CMD) $(QEMU_RUN_FLAGS) $(QEMU_EFI_ARGS) $(QEMU_STDERR_FILTER)
+
+run-direct:
+	$(QEMU_CMD) $(QEMU_GUI_FLAGS) $(QEMU_GUI_DIRECT_ARGS) $(QEMU_STDERR_FILTER)
+
+run-headless-direct:
+	$(QEMU_CMD) $(QEMU_RUN_FLAGS) $(QEMU_DIRECT_ARGS) $(QEMU_STDERR_FILTER)
 
 run-gui-hvf:
 	$(MAKE) run-gui QEMU_GUI_ACCEL=hvf QEMU_GUI_CPU=host

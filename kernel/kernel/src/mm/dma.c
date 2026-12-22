@@ -135,6 +135,15 @@ void dma_init(void) {
     _dma.phy_base = _sys_info.sys_dma.phy_base;
     _dma.v_base = _sys_info.sys_dma.v_base;
     _dma.size = _sys_info.sys_dma.size;
+    /* Keep the DMA window winnable: general allocation (page tables, refs == 0
+       and unmovable) must not litter it, or compaction can never claim a
+       window here. Register it as the allocator's LAST-resort reserve (after
+       the shm range), so under a near-full-RAM load its bottom stays free for
+       a direct contiguous claim. Free pages stay usable by everyone, just
+       handed out last; dma_alloc itself claims via kalloc_contig (bitmap),
+       which is unaffected by list order. */
+    if(_dma.size != 0)
+        kalloc_reserve_range(_dma.phy_base, _dma.phy_base + _dma.size, 1);
 }
 
 void dma_free(int32_t pid, ewokos_addr_t phy_addr) {
@@ -203,8 +212,9 @@ ewokos_addr_t dma_alloc(int32_t pid, uint32_t size) {
         return 0;
 
     /* Draw a physically-contiguous run from general RAM inside the DMA
-     * range, compacting via page_move when no free run exists. */
-    ewokos_addr_t paddr = mm_alloc_contig(size, _dma.phy_base, _dma.size);
+     * range, compacting via page_move when no free run exists. Only the
+     * kernel lock is held here, so the compaction may yield between quanta. */
+    ewokos_addr_t paddr = mm_alloc_contig(size, _dma.phy_base, _dma.size, 1);
     if(paddr == 0) {
         kfree(n);
         return 0;
@@ -219,6 +229,18 @@ ewokos_addr_t dma_alloc(int32_t pid, uint32_t size) {
         _dma.head->prev = n;
     _dma.head = n;
     return paddr;
+}
+
+/* The pool is a linear map, so a range inside it translates without a page
+ * table walk.  Cache maintenance on big DMA buffers uses this to avoid one
+ * walk per page. */
+int dma_linear_range(ewokos_addr_t vaddr, uint32_t size, ewokos_addr_t* phy) {
+    if(_dma.v_base == 0 || size == 0)
+        return 0;
+    if(vaddr < _dma.v_base || vaddr + size > _dma.v_base + _dma.size)
+        return 0;
+    *phy = dma_phy_addr(vaddr);
+    return 1;
 }
 
 ewokos_addr_t dma_phy_addr(ewokos_addr_t vaddr) {

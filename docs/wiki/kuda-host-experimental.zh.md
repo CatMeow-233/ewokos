@@ -17,8 +17,9 @@
 [28 KUDA](28-kuda.zh.md)）。**llm 引擎**（`projects/llm`）是 GGUF 推理栈
 （命令行 `llm`、HTTP 服务 `llm_server`），全部计算都经 KUDA 发出（见
 [`llm/README.md`](../../projects/llm/README.md)）。分支新增的都是主机端的部分；
-它唯一改动的上游文件是 `llm/libs/engine/src/llm.c`（主机构建开关，加上两处照搬上游的修正），
-列在 `README_5090.md` 里。
+它唯一改动的上游文件是 `llm/libs/engine/src/llm.c`：把主机构建开关 `LLM_HOST` 拆成“在 POSIX 主机上构建”
+与 `LLM_HOST_UNIFIED_PTR`（“设备指针就是主机指针”，只用于模拟器），这样 `-DLLM_HOST -DLLM_REAL_CUDA` 能为独立显卡构建。
+分支以前在这个文件里带着的两处上游修正，从 `f79e78c` 起已经在上游里。细节见 `README_5090.md`。
 
 本页的所有内容只在一台没有 GPU 的 x86-64 Linux 主机上检查过（gcc 13、clang 18、带 numpy 的 Python 3.13）。
 第 1 节的上机命令在那里只对假驱动和假的 `nvcc` 运行过。
@@ -31,8 +32,11 @@
 在装了 NVIDIA 官方驱动的 Linux PC 上，同一套 libkuda API **在链接时**由真正的
 CUDA driver API 实现：构建时用 `kuda/backends/cuda_driver_b1/`（`kuda_cuda.c` +
 `cuda_bridge.c`）取代 libkuda，再链接官方的 `libcuda`。不经过 EwokOS，也不需要
-自己写显卡驱动。转接层实现了 `llm`、`llm_server` 与实验层用到的 21 个 `ku*`
-函数（`kuda.h` 声明了 46 个）；调用其他 `ku*` 函数会在链接时报错，而不是悄悄出错。
+自己写显卡驱动。转接层实现了 `llm`、`llm_server` 与实验层用到的 24 个 `ku*`
+函数（`kuda.h` 声明了 60 个；合并上游 `f79e78c` 之前是 46 个里的 21 个）；调用其他 `ku*` 函数会在链接时报错，
+而不是悄悄出错。有一处刻意的不同：官方驱动的 `CUDA_ERROR_LAUNCH_FAILED`（719）被改成 `KUDA_ERROR_UNKNOWN` 返回，
+因为引擎的 `CHECK()` 把 719 当成 Orin 上的假超时，会带着已失效的 context 继续跑。RTX 5090 出错时报的是不是 719，
+没有在 RTX 5090 上验证。
 
 | 步骤 | 命令（在 `projects/` 下执行） | 产物 |
 |---|---|---|
@@ -52,8 +56,8 @@ CUDA Toolkit。它依序执行六个步骤：
 
 | 步骤 | 检查什么 | 脚本 |
 |---|---|---|
-| `b1` | 路线 B1 转接层对假驱动的自检（有 `system/` 时 46 项，没有时 41 项） | `kuda/backends/cuda_driver_b1/tests/run_selfcheck.sh` |
-| `selftest` | 稳定版引擎在 CPU 模拟器上的 `llm --selftest`，与记录下来的基准比对 | `llm/scripts/host/selftest_sim.sh` |
+| `b1` | 路线 B1 转接层对假驱动的自检（有 `system/` 时 53 项，没有时 47 项） | `kuda/backends/cuda_driver_b1/tests/run_selfcheck.sh` |
+| `selftest` | 稳定版引擎在 CPU 模拟器上的 `llm --selftest`，跑两次，分别与两份基准比对：描述表模式（模拟器自己的核心表，`LLM_SIM_OPS=1`；1582 项）与补齐模式（读提交的 `kuda/cubin` 映像；1551 项） | `llm/scripts/host/selftest_sim.sh` |
 | `simimg` | 让模拟器能载入 cubin/fatbin 核心映像的主机端载入层 | `kuda/backends/sim_host/tests/run.sh` |
 | `api` | API 锁：稳定头文件 `kuda.h`、`kuda_sim.h`、`llm.h`、`gguf.h`、`tok.h` 只能新增 | `llm/scripts/host/api_lock.sh` |
 | `x` | 实验层的全部测试 | `llm/experimental/tests/run.sh` |
@@ -67,12 +71,13 @@ sh projects/llm/scripts/check_host.sh
 sh projects/llm/scripts/check_host.sh --cc clang
 ```
 
-完整跑一次大约 100 秒。日志在 `projects/llm/build/check_host/`
+合并上游 `f79e78c` 之后，`selftest` 要把上游完整的自我测试跑两次，所以完整跑一次要十几分钟以上：在一台与别的工作共用的 4 核主机上，用 gcc 依序跑一次是 993 秒
+（`b1` 153 秒、`selftest` 557 秒、`x` 211 秒，其余约 70 秒）；合并之前大约 100 秒。日志在 `projects/llm/build/check_host/`
 （用 `CHECK_HOST_OUT=<目录>` 改）。最后一行必须是 `結果：全部通過`、退出码 0；
 退出码 1 表示有步骤失败，2 表示用法错误。没有 `system/` 目录时，`selftest`
-步骤和 `b1` 的部分小项列为“略过”（不算失败）；这时最后一行是
-`結果：通過（1 項略過；1 項部分略過：b1）`、退出码 0，而略过的检查等于没有检查。
-在当前的树上，两种编译器都是 `結果：全部通過`，按上面那样从主仓库根目录执行也一样；
+步骤、`b1` 的部分小项和 `x` 的三行（稳定版 CLI 现在需要 `system/` 的头文件）列为“略过”（不算失败）；这时最后一行是
+`結果：通過（1 項略過；2 項部分略過：b1 x）`、退出码 0，而略过的检查等于没有检查。
+在当前的树上，两种编译器都是 `結果：全部通過`（合并之后是在 `projects/` 的副本里跑的；按上面那样从主仓库根目录执行，最后一次检查是在合并之前）；
 `x` 步骤报告 `12 項，檢查通過 6492、失敗 0`（12 行、6492 项检查通过）。
 `formula` 模块（第 3 节）有些小项需要主机上不一定有的东西，例如 3.8 以上带 numpy 的
 `python3`、C++ 编译器、能生成 AArch64 汇编的 clang。主机缺少其中一样时，那个小项被略过，
@@ -89,7 +94,7 @@ sh projects/llm/scripts/check_host.sh --cc clang
 （`llm/experimental/`、`kuda/experimental/`），与稳定代码并列，绝不修改它。
 稳定头文件、稳定核心映像 `ops.cubin`、现有程序与上游的文件保持原样；稳定版的
 构建不编译任何实验文件。离线检查机械地守住这一点：`api` 锁住头文件，`selftest`
-把稳定引擎与基准比对，`b1` 检查所有使用方只调用转接层提供的 21 个 `ku*` 函数。
+把稳定引擎与基准比对，`b1` 检查所有使用方只调用转接层提供的 24 个 `ku*` 函数。
 实验层有自己带版本号的头文件、自己的工具 `llm_x`、自己的测试，以及自己的核心
 模块 **`ops_x`**：8 个核心，每个是一个 `kuda/experimental/ops/x_<名称>.cu`。
 模拟器执行它们的 C 对应版本（同一份 `.cu` 当作 C 编译）；在显卡上 `ops_x.cubin` 与 `ops.cubin` 分开载入。这些核心是
@@ -186,21 +191,27 @@ python3 -B llm/experimental/formula/py/fnetpy.py check llm/build/fnet_demo/small
 分支会定期合并上游 `ewokos.projects`。简要步骤：
 
 1. 先开始主仓库的合并（上游分支 `master`），让 `system/` 变成合并后的内容；唯一的
-   冲突是子模块指针 `projects`，先不解决。然后在 `projects/` 里合并上游 `main`，
-   在合并后的树上跑离线检查。
-2. 上游有意改动的地方会让某些步骤变红，要手动处理：新的稳定核心文件要在
-   `kuda/scripts/kernels.manifest` **以及** `kuda/scripts/build_cubins_sm120.sh`
-   里的备用清单中分类（`b1` 的第 [7] 项比对两者）；新的稳定 API 项用
-   `api_lock.sh --update` 记录；自我测试结果变了，先用 `selftest_sim.sh --tree <目录>`
-   在干净的上游树上对照，确认原因在上游之后，用 `selftest_sim.sh --update`
-   记录（审查过的提前中止用 `--update --accept-abort`）。
-3. 用 gcc 和 clang 再跑一次。最后一行是
-   `結果：通過（1 項用了已接受的例外：selftest）` 时，表示只是靠基准里记录的、
-   审查过的例外才通过。
-4. 在 `projects/` 里提交，再回到主仓库，把 `projects` 子模块指向这个提交，完成合并
-   （`git add projects`、`git commit`）。
+   冲突是子模块指针 `projects`，先不解决。然后在 `projects/` 里合并上游 `main`。
+   那里唯一可能冲突的是 `llm/libs/engine/src/llm.c`：取上游的版本，再把 `LLM_HOST_UNIFIED_PTR` 的拆分放回去。
+2. 在合并后的树上跑离线检查，改动之前先查清每个变红步骤的原因：上游改了什么，分支的哪个文件要跟着改。
+   只改分支自己的文件，不改上游的文件，也不靠改写基准或锁定文件让它变绿。
+3. 然后用工具重新产生生成的文件：新的稳定核心文件要在 `kuda/scripts/kernels.manifest` **以及**
+   `kuda/scripts/build_cubins_sm120.sh` 里的备用清单中分类（`b1` 的第 [7] 项比对两者）；新的稳定 API 项用
+   `api_lock.sh --update` 记录；自我测试结果变了，先用 `selftest_sim.sh --tree <目录>` 在干净的上游树上对照，
+   确认原因在上游之后，记进两份基准（`selftest_sim.sh --update`，以及加上
+   `--image-fill --baseline llm/scripts/host/selftest_sim.fill.baseline`）。
+4. 用 gcc 和 clang 再跑，直到两次都是 `結果：全部通過`；更新文档里的数字，在 `projects/` 里提交，
+   再回到主仓库，把 `projects` 子模块指向这个提交，完成合并（`git add projects`、`git commit`）。
 
-完整流程见 [`llm/scripts/README.md`](../../projects/llm/scripts/README.md)。
+合并上游 `f79e78c`（`kuda/` 与 `llm/` 下 126 个上游提交）是
+[`llm/scripts/README.md`](../../projects/llm/scripts/README.md) 第 6 节的范例。这次需要：转接层新增三个函数
+（`kuCtxSynchronize`、`kuFuncGetAttribute`、`kuOccupancyMaxActiveBlocksPerMultiprocessor`）；主机构建清单加上新的
+`llm/libs/gguf/src/iquant.c`，并把板上用的探针 `ops/fence.cu` 排除在模拟器构建之外；给 28 个新核心文件分类；
+模拟器接合层加上 sm_87 的设备模型，因为核心现在自己拆开 fatbin 容器；自我测试改成描述表模式，因为提交的
+`ops.cubin` 里有 8 个模拟器跑不了的核心（补齐模式把这 8 个从模块里拿掉，所以模拟器没有检查到它们）；API 锁新增 84 行。
+另有三处上游行为是离线检查看不到、读 diff 才找到的，现在都有检查：引擎把错误 719 当成提醒继续跑；`rms_add`
+的一条退路会覆盖残差（所以 `rms_add.cu` 是 sm_120 的必备核心）；`ops_all.cu` 开始用条件编译包住部分 include。
+这些都没有在 RTX 5090 上运行过。
 
 ## 5. 细节在哪里
 

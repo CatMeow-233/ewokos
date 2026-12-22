@@ -12,6 +12,7 @@
 #include <string.h>
 #include <ewoksys/vfs.h>
 #include <sys/time.h>
+#include <time.h>
 
 static uint32_t fcntl_wait_event(int cmd) {
     switch (cmd) {
@@ -32,6 +33,7 @@ static uint32_t fcntl_wait_event(int cmd) {
             return VFS_EVT_WR;
         case SOCK_RECV:
         case SOCK_RECVFROM:
+        case SOCK_RECVFROM_BATCH:
         case SOCK_ACCEPT:
             return VFS_EVT_RD;
         case SOCK_CONNECT:
@@ -47,6 +49,7 @@ static int fcntl_wait_uses_fd_visibility(int cmd) {
     switch (cmd) {
         case SOCK_RECV:
         case SOCK_RECVFROM:
+        case SOCK_RECVFROM_BATCH:
         case SOCK_ACCEPT:
         case SOCK_CONNECT:
         case SOCK_SEND:
@@ -68,6 +71,17 @@ static int do_vfs_fcntl(int fd, int cmd, proto_t* arg_in, proto_t* arg_out){
         ret = vfs_fcntl(fd, cmd,  arg_in , arg_out);
         if(ret != VFS_ERR_RETRY)
             break;
+        /*
+         * Honor O_NONBLOCK (stored in file->flags by fcntl(F_SETFL), the
+         * same flag libgloss read/write check). A non-blocking caller must
+         * get EAGAIN immediately instead of being parked in vfs_block:
+         * servers like lighttpd loop accept()/recv() until EAGAIN and would
+         * otherwise sleep the whole process on the second empty attempt.
+         */
+        if(wait_event != 0 && (vfs_get_flags(fd) & O_NONBLOCK)) {
+            errno = EAGAIN;
+            return -1;
+        }
         if(wait_event == 0 || info.node == 0) {
             usleep(3000);
             continue;
@@ -123,8 +137,73 @@ int socket (int domain, int type, int protocol){
 }
 
 int socketpair (int domain, int type, int protocol,int fds[2]){
-    //TODO:
-    return -1;
+    /*
+     * netd has no unix-domain transport; emulate the stream socketpair
+     * that ported code (e.g. CPython asyncio's self-pipe) needs with a TCP
+     * connection over the loopback interface.  bind(port 0) does not
+     * allocate an ephemeral port in the stack and there is no getsockname
+     * yet, so pick a random high port and retry on conflict.
+     */
+    (void)domain;
+    (void)protocol;
+    if (type != SOCK_STREAM) {
+        errno = EOPNOTSUPP;
+        return -1;
+    }
+    if (fds == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd < 0)
+        return -1;
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_un.s_addr = htonl(INADDR_LOOPBACK);
+
+    static uint32_t seq = 0;
+    uint32_t seed = (uint32_t)getpid() ^ (uint32_t)time(NULL) ^ (++seq * 2654435761u);
+    int bound = 0;
+    for (int i = 0; i < 64; i++) {
+        seed = seed * 1103515245u + 12345u;
+        addr.sin_port = htons((unsigned short)(49152 + (seed >> 16) % 16384));
+        if (bind(lfd, (struct sockaddr*)&addr, sizeof(addr)) == 0) {
+            bound = 1;
+            break;
+        }
+    }
+    if (!bound) {
+        close(lfd);
+        errno = EADDRINUSE;
+        return -1;
+    }
+    if (listen(lfd, 1) != 0) {
+        close(lfd);
+        return -1;
+    }
+
+    int cfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (cfd < 0) {
+        close(lfd);
+        return -1;
+    }
+    if (connect(cfd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+        close(cfd);
+        close(lfd);
+        return -1;
+    }
+    int afd = accept(lfd, NULL, NULL);
+    close(lfd);
+    if (afd < 0) {
+        close(cfd);
+        return -1;
+    }
+    fds[0] = cfd;
+    fds[1] = afd;
+    return 0;
 }
 
 int bind (int fd, const struct sockaddr* addr, uint32_t len){
@@ -287,6 +366,58 @@ int32_t recvfrom (int fd, void * buf, uint32_t n,
     return ret;
 }
 
+/*
+ * Pull up to `max` datagrams with a single IPC. Returns the number of
+ * datagrams written into `buf` (each record is [u32 len][payload]), or -1.
+ * The per-datagram IPC of recvfrom() costs more than the rest of the receive
+ * path put together at line rate.
+ */
+int32_t recvfrom_batch(int fd, void *buf, uint32_t size, int max,
+        uint32_t *lens, struct sockaddr *addrs, uint32_t *addr_lens) {
+    proto_t in, out;
+    int ret;
+
+    if (buf == NULL || size == 0 || max <= 0)
+        return -1;
+    PF->init(&in)->addi(&in, (int32_t)size)->addi(&in, max);
+    PF->init(&out);
+    ret = do_vfs_fcntl(fd, SOCK_RECVFROM_BATCH, &in, &out);
+    if (ret != 0) {
+        PF->clear(&in);
+        PF->clear(&out);
+        return ret == VFS_ERR_RETRY ? -2 : -1;
+    }
+
+    uint8_t *out_buf = (uint8_t *)buf;
+    uint32_t pos = 0;
+    int count = 0;
+    for (;;) {
+        int32_t len = proto_read_int(&out);
+        if (len < 0)
+            break;
+        uint32_t alen = (uint32_t)proto_read_int(&out);
+        void *p = proto_read(&out, &len);
+        if (p == NULL || len <= 0 || pos + (uint32_t)len > size)
+            break;
+        memcpy(out_buf + pos, p, (size_t)len);
+        pos += (uint32_t)len;
+        if (lens != NULL)
+            lens[count] = (uint32_t)len;
+        void *ap = proto_read(&out, &alen);
+        if (addrs != NULL && addr_lens != NULL && ap != NULL) {
+            uint32_t n = addr_lens[count] < alen ? addr_lens[count] : alen;
+            memcpy(&addrs[count], ap, n);
+            addr_lens[count] = alen;
+        }
+        count++;
+        if (count >= max)
+            break;
+    }
+    PF->clear(&in);
+    PF->clear(&out);
+    return count;
+}
+
 int32_t sendmsg (int fd, const struct msghdr *message,int flags){
     //TODO:
     return -1;
@@ -415,15 +546,20 @@ int accept (int fd, struct sockaddr* addr,uint32_t * addr_len){
 }
 
 int shutdown (int fd, int how){
-    int ret;
-    proto_t in, out;
-    PF->init(&in)->addi(&in, how);
-    PF->init(&out);
-    ret = do_vfs_fcntl(fd, SOCK_CLOSE, NULL , &out);
-    if(ret == 0)
-        ret = proto_read_int(&out);
-    PF->clear(&out);
-    return ret;
+    /*
+     * EwokOS has no half-close: netd's SOCK_CLOSE detaches the socket from
+     * the task and fully closes the stack pcb while the vfs fd stays open,
+     * so any later read()/write() on that fd fails with EBADF.  Mapping
+     * shutdown(SHUT_WR) onto it truncates in-flight responses -- lighttpd
+     * shuts the write side after queueing the response body and then drains
+     * the read side, which would die on EBADF before the body goes out.
+     * Report ENOSYS instead so callers fall back to a plain close() once
+     * they are done (tcp_close still sends a graceful FIN).
+     */
+    (void)fd;
+    (void)how;
+    errno = ENOSYS;
+    return -1;
 }
 
 // DNS-related structures
@@ -672,6 +808,81 @@ in_addr_t inet_addr(const char *cp) {
     return INADDR_NONE;
 }
 
+/*
+ * inet_aton -- classic BSD parser: dotted quad plus the legacy shorthand
+ * forms (a, a.b, a.b.c) with decimal/octal/hex parts.  Returns 1 on
+ * success and stores the address in network byte order, 0 on failure
+ * (it does not touch errno, unlike inet_pton).
+ */
+int inet_aton(const char *cp, struct in_addr *inp) {
+    if (cp == NULL || inp == NULL)
+        return 0;
+    if (inet_pton(AF_INET, cp, inp) == 1)
+        return 1;
+
+    uint32_t parts[4];
+    int nparts = 0;
+    const char *p = cp;
+    while (nparts < 4) {
+        char *end;
+        unsigned long v = strtoul(p, &end, 0);
+        if (end == p)
+            return 0;
+        parts[nparts++] = (uint32_t)v;
+        if (*end == 0)
+            break;
+        if (*end != '.')
+            return 0;
+        p = end + 1;
+        if (nparts == 4)
+            return 0; /* trailing dot / fifth part */
+    }
+
+    uint32_t addr;
+    switch (nparts) {
+    case 1:
+        addr = parts[0];
+        break;
+    case 2:
+        if (parts[0] > 0xff || parts[1] > 0xffffff)
+            return 0;
+        addr = (parts[0] << 24) | parts[1];
+        break;
+    case 3:
+        if (parts[0] > 0xff || parts[1] > 0xff || parts[2] > 0xffff)
+            return 0;
+        addr = (parts[0] << 24) | (parts[1] << 16) | parts[2];
+        break;
+    case 4:
+        if (parts[0] > 0xff || parts[1] > 0xff ||
+            parts[2] > 0xff || parts[3] > 0xff)
+            return 0;
+        addr = (parts[0] << 24) | (parts[1] << 16) |
+               (parts[2] << 8) | parts[3];
+        break;
+    default:
+        return 0;
+    }
+    inp->s_un.s_addr = htonl(addr);
+    return 1;
+}
+
+/* Legacy resolver error variable (netdb.h). */
+int h_errno = 0;
+
+/*
+ * Reverse lookups are not implemented by the EwokOS DNS client (forward
+ * queries only).  Report HOST_NOT_FOUND so callers fall back to numeric
+ * addresses instead of blocking on a nonexistent PTR path.
+ */
+struct hostent *gethostbyaddr(const void *addr, socklen_t len, int type){
+    (void)addr;
+    (void)len;
+    (void)type;
+    h_errno = HOST_NOT_FOUND;
+    return NULL;
+}
+
 struct hostent *gethostbyname(const char *name){
     int last_errno = 0;
     // Validate input arguments.
@@ -790,7 +1001,6 @@ static int addrinfo_append(struct addrinfo **list, struct in_addr address,
     entry->ai_protocol = protocol;
     entry->ai_addrlen = sizeof(*in);
     entry->ai_addr = (struct sockaddr *)in;
-    in->sin_len = sizeof(*in);
     in->sin_family = AF_INET;
     in->sin_port = htons(port);
     in->sin_addr = address;

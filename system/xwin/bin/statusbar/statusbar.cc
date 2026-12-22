@@ -1,20 +1,22 @@
 #include <Widget/WidgetWin.h>
 #include <Widget/WidgetX.h>
 #include <Widget/Blank.h>
-#include <Widget/Label.h>
 #include <x++/X.h>
 #include <unistd.h>
 #include <fcntl.h>
-#include <ewoksys/vdevice.h>
-#include <ewoksys/kernel_tic.h>
+#include <stdio.h>
 #include <time.h>
+#include "QuickPanel.h"
 
 using namespace Ewok;
 
 class PowerInfo : public Widget {
 	int powerFD;
+	int present;
+	int ac;
 	int batt;
 	int charging;
+	QuickPanel* panel;
 
 	/*lightning bolt, drawn as two overlapping triangles since libgraph
 	  has no filled polygon, zigzag reads well even at small sizes*/
@@ -55,6 +57,19 @@ class PowerInfo : public Widget {
 					txt, theme->getFont(), theme->basic.fontSize, 0xff000000, FONT_ALIGN_CENTER);
 	}
 
+	void drawPowerState(graph_t* g, XTheme* theme, const grect_t& r) {
+		const char* txt = "AC";
+		if(present < 0)
+			txt = "--";
+		else if(!ac)
+			txt = "--";
+		graph_draw_text_font_align(g, r.x+1, r.y+1, r.w, r.h,
+					txt, theme->getFont(), theme->basic.fontSize, 0xff000000, FONT_ALIGN_CENTER);
+		graph_draw_text_font_align(g, r.x, r.y, r.w, r.h,
+					txt, theme->getFont(), theme->basic.fontSize,
+					ac ? 0xff22dd22 : 0xffcccccc, FONT_ALIGN_CENTER);
+	}
+
 	void drawBase(graph_t* g, grect_t& r) {
 		graph_gradation(g, r.x, r.y+2, 5, r.h-4, 0xffffffff, 0xffaaaaaa, true);
 		graph_rect(g, r.x, r.y+2, 5, r.h-4, 0xff000000);
@@ -72,12 +87,23 @@ class PowerInfo : public Widget {
 protected:
 	void onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 		//graph_fill_rect(g, r.x, r.y, r.w, r.h, theme->basic.bgColor);
+		if(present <= 0) {
+			drawPowerState(g, theme, r);
+			return;
+		}
 		grect_t rb = {r.x+4, r.y+4, r.w-8, r.h-8};
 		drawBase(g, rb);
 		if(charging)
 			drawCharging(g, theme, rb, batt);
 		else
 			drawBat(g, theme, rb, batt);
+	}
+
+	bool onMouse(xevent_t* ev) {
+		if(ev->state != MOUSE_STATE_CLICK || panel == NULL)
+			return false;
+		panel->toggle(this);
+		return true;
 	}
 
 	void onTimer(uint32_t timerFPS, uint32_t timerSteps) {
@@ -92,12 +118,20 @@ protected:
 			uint8_t buf[4];
 			if(read(powerFD, buf, 3) != 3)
 				return;
-			if(buf[0] == 0)
-				return;
-
-			changed = (charging != (buf[1] ? 1 : 0)) || (batt != buf[2]);
-			charging = buf[1] ? 1 : 0;
-			batt = buf[2];
+			int np = buf[0] ? 1 : 0;
+			int na = buf[1] ? 1 : 0;
+			int nb = np ? buf[2] : 0;
+			changed = (present != np) || (ac != na) ||
+				(present > 0 && ((charging != na) || (batt != nb)));
+			present = np;
+			ac = na;
+			if(present) {
+				charging = na;
+				batt = nb;
+			} else {
+				charging = 0;
+				batt = 0;
+			}
 		}
 		/* only the charging bolt animates per tick: an unchanged level must
 		 * not repaint, every repaint here recomposites the glass above */
@@ -108,10 +142,15 @@ protected:
 public:
 	inline PowerInfo() {
 		powerFD = -1;
+		present = -1;
+		ac = 0;
 		batt = 0;
 		charging = 0;
+		panel = NULL;
 		setAlpha(true);
 	}
+
+	inline void setPanel(QuickPanel* p) { panel = p; }
 	
 	inline ~PowerInfo() {
 		if(powerFD > 0)
@@ -119,6 +158,57 @@ public:
 	}
 };
 
+
+class TempInfo : public Widget {
+	int tempC;
+	bool valid;
+
+protected:
+	void onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
+		char txt[16];
+		if(valid)
+			snprintf(txt, sizeof(txt), "%dC", tempC);
+		else
+			snprintf(txt, sizeof(txt), "--C");
+		graph_draw_text_font_align(g, r.x+1, r.y+1, r.w, r.h,
+					txt, theme->getFont(), theme->basic.fontSize, 0xff000000, FONT_ALIGN_CENTER);
+		graph_draw_text_font_align(g, r.x, r.y, r.w, r.h,
+					txt, theme->getFont(), theme->basic.fontSize, 0xffcccccc, FONT_ALIGN_CENTER);
+	}
+
+	void onTimer(uint32_t timerFPS, uint32_t timerSteps) {
+		if((timerSteps % 4) != 0)
+			return;
+		char buf[128];
+		int n = -1;
+		int fd = ::open("/dev/temp0", O_RDONLY);
+		if(fd >= 0) {
+			n = (int)read(fd, buf, sizeof(buf) - 1);
+			::close(fd);
+		}
+		int mc = -1;
+		if(n > 0) {
+			buf[n] = 0;
+			char* p = strstr(buf, "tctl_mc=");
+			if(p != NULL)
+				sscanf(p + 8, "%d", &mc);
+		}
+		int nv = (mc >= 0);
+		int nc = nv ? (mc + 500) / 1000 : 0;
+		if(valid != nv || tempC != nc) {
+			valid = nv;
+			tempC = nc;
+			update();
+		}
+	}
+
+public:
+	inline TempInfo() {
+		tempC = 0;
+		valid = false;
+		setAlpha(true);
+	}
+};
 
 class DateTime : public Widget {
 	uint32_t sec;
@@ -168,6 +258,8 @@ public:
 };
 
 class RWidget: public RootWidget {
+	QuickPanel* panel;
+	Widget* powerInfo;
 protected:
 	void onRepaint(graph_t* g, XTheme* theme, const grect_t& r) {
 		graph_set(g, r.x, r.y, r.w, r.h, 0x44000000);
@@ -178,6 +270,22 @@ protected:
 		graph_draw_text_font(g, r.x+4, r.y, logo,
 					theme->getFont(), theme->basic.fontSize, 0xffcccccc);
 	}
+
+	/*the bar is a NO_FOCUS window, so pressing it never unfocuses the
+	  panel; a press anywhere on the bar outside the battery still counts
+	  as "outside" and must close the panel (battery presses toggle it)*/
+	bool onEvent(xevent_t* ev) {
+		if(ev->type == XEVT_MOUSE && ev->state == MOUSE_STATE_DOWN &&
+				panel != NULL && powerInfo != NULL && panel->shown()) {
+			grect_t r = powerInfo->getScreenArea();
+			if(!check_in_rect(ev->value.mouse.x, ev->value.mouse.y, &r))
+				panel->hide();
+		}
+		return Container::onEvent(ev);
+	}
+public:
+	RWidget(): panel(NULL), powerInfo(NULL) { }
+	void setPanel(QuickPanel* p, Widget* pi) { panel = p; powerInfo = pi; }
 };
 
 int main(int argc, char** argv) {
@@ -199,9 +307,25 @@ int main(int argc, char** argv) {
 	datetime->fix(X::hidpiSize(96), 0);
 	root->add(datetime);
 
+	/*the temperature readout rides /dev/temp0 (the strix.halo tempd
+	  tctl_mc= protocol); on machines without that sensor the widget
+	  would paint a permanent "--C" placeholder, so it only exists
+	  when the device is present at boot (tempd starts before xsession)*/
+	int tempFD = ::open("/dev/temp0", O_RDONLY);
+	if(tempFD >= 0) {
+		::close(tempFD);
+		TempInfo* tempInfo = new TempInfo();
+		tempInfo->fix(X::hidpiSize(40), 0);
+		root->add(tempInfo);
+	}
+
+	QuickPanel* panel = new QuickPanel();
+
 	PowerInfo* powerInfo = new PowerInfo();
 	powerInfo->fix(X::hidpiSize(48), 0);
+	powerInfo->setPanel(panel);
 	root->add(powerInfo);
+	root->setPanel(panel, powerInfo);
 
 	win.open(&x, -1, 0, 0, scr.size.w, X::hidpiSize(20), "statusbar", XWIN_STYLE_NO_FOCUS | XWIN_STYLE_SYSBOTTOM | XWIN_STYLE_NO_FRAME | XWIN_STYLE_NO_TITLE | XWIN_STYLE_NO_BG_EFFECT);
 	win.setTimer(2);

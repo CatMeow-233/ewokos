@@ -352,12 +352,15 @@ if(asid != 0 && asid < asid_limit()) {
 
 每个地址空间都带自己的 **ASID**（Address Space Identifier，地址空间标识符），且其用户 PTE
 是 `nG`，所以把 `TTBR0` 载入 `base | (asid<<48)` 就是切换的*全部* TLB 工作——上一个空间的
-表项只是不再匹配、并保持温热。不做任何失效。只有 ASID 装不进该核宽度（或 `asid==0`）的
-空间才回退到本核全量失效。`asid_limit()` 读 `ID_AA64MMFR0_EL1.ASIDBits`，从而同时支持
-8 位与 16 位 ASID 的核，而不是想当然。
+表项只是不再匹配、并保持温热。不做任何失效。只有 ASID 装不进该核宽度（或 `asid==0`，
+ASID 分配器耗尽时也归于此）的空间才回退到本核全量失效。`asid_limit()` 读
+`ID_AA64MMFR0_EL1.ASIDBits`，从而同时支持 8 位与 16 位 ASID 的核，而不是想当然。
 
-当一个 ASID 被*回收*（pde 槽被复用）时，`flush_tlb_asid()` 会在所有核上丢弃旧持有者的带标
-表项，让复用的编号绝不会透过残留解析到旧主人。
+ASID 来自一个 128 槽位图（[proc.c](../../kernel/kernel/src/proc.c) 的
+`asid_alloc()`/`asid_free()`），而非页表槽：空间创建时申领一个，退出时归还。
+当一个 ASID 被*回收*复用时，`flush_tlb_asid()` 会在所有核上丢弃旧持有者的带标
+表项，让复用的编号绝不会透过残留解析到旧主人——新持有者在分配时也会先被失效一遍。
+位图用尽时空间拿到 ASID 0，每次切换都走全量失效路径，所以活跃地址空间数没有硬上限。
 
 ### (c) 加载代码 / `exec`——`proc.c`
 
@@ -405,9 +408,15 @@ dcache_flush_range((void*)P2V(paddr), pages * PAGE_SIZE);
 | 失效 I-cache | `ic iallu` | `ic ialluis` |
 | ARMv7 全 TLB | `TLBIALL (c8,c7,0)` | `TLBIALLIS (c8,c3,0)` |
 | ARMv7 I-cache | `ICIALLU (c7,c5,0)` | `ICIALLUIS (c7,c1,0)` |
+| RISC-V TLB 失效 | `sfence.vma` | `sbi_remote_sfence_vma`（向其他每个 hart 发 SBI IPI） |
+| RISC-V I-cache | `fence.i` | `sbi_remote_fence_i`（向其他每个 hart 发 SBI IPI） |
 
 屏障也与域配对：广播操作用 `dsb ish`（inner-shareable），
 `__flush_tlb_local` 里的仅本核回退用 `dsb nsh`（non-shareable）。
+
+riscv 没有硬件广播指令：远程形式是同步的 SBI 调用，向其他每个 hart 发 IPI
+并等待完成，开销远大于 ARM 的 `is` 操作——务必让它们远离热路径
+（例如 `proc_switch` 就不需要远程 fence）。
 
 ## 23.10 用血泪换来的教训（优化前请先读）
 

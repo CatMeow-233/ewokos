@@ -46,6 +46,13 @@ void flush_tlb(void) {
 #endif
 }
 
+/* Data-page maintenance for the RCU rendezvous: publish the D-cache and
+ * drop local translations; the I-cache sweep is code-load's job. */
+void flush_tlb_local(void) {
+    flush_dcache();
+    __flush_tlb();
+}
+
 /* No per-line publish on this platform: fall back to the full flush_tlb(). */
 void flush_tlb_nosweep(void) {
     flush_tlb();
@@ -61,6 +68,13 @@ void dcache_flush_range(const void* start, uint32_t size) {
     if(size == 0)
         return;
     __dcache_flush_poc_range((uint32_t)start, (uint32_t)start + size);
+}
+
+int arch_cache_op(const void* start, uint32_t size, uint32_t op) {
+    (void)start;
+    (void)size;
+    (void)op;
+    return -1;
 }
 
 void flush_tlb_addr(ewokos_addr_t addr) {

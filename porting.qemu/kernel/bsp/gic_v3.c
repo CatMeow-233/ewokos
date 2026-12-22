@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <mm/mmu.h>
 #include <kernel/hw_info.h>
+#include <kernel/core.h>
 
 /*
  * GICv3 driver for the QEMU virt machine (machine.virt).
@@ -11,8 +12,8 @@
  *
  * QEMU virt layout (all inside the MMIO_BASE -> 0x08000000 256MB window):
  *   GICD 0x08000000, GICR 0x080A0000, redistributor stride 0x20000.
- *   CPU affinities are Aff0 = 0..3 (MPIDR 0x0..0x3), so SGIs target the
- *   Aff0 target-list bits, not Aff1 like SC8280XP.
+ *   CPU affinities are Aff0 = core index (MPIDR 0x0..N-1, Aff1 = 0), so
+ *   SGIs target the Aff0 target-list bits, not Aff1 like SC8280XP.
  *
  * Interrupt model used by EwokOS:
  *   - SGIs/PPIs (INTID < 32) live in each core's redistributor,
@@ -53,7 +54,6 @@
 #define GIC_SPURIOUS       1023
 #define GIC_PRIO           0xA0
 
-#define VIRT_CORES         4
 #define VIRT_GICR_STRIDE   0x20000
 #define VIRT_TIMER_IRQ     27
 #define VIRT_IPI_IRQ       0
@@ -134,7 +134,17 @@ static void redist_wake(uint32_t core) {
     uint32_t waker = rd32(rd, GICR_WAKER);
     waker &= ~GICR_WAKER_PROCESSOR_SLEEP;
     wr32(rd, GICR_WAKER, waker);
-    for (volatile uint32_t i = 0; i < 1000000; i++) {
+    /*
+     * GICv3 asks software to poll WAKER.ChildrenAsleep after clearing
+     * ProcessorSleep. QEMU's model keeps that bit set, so a big bound only
+     * burns MMIO exits: under hvf each read is a few microseconds and the old
+     * 1,000,000-iteration loop cost 0.8-5s per core. That stall is what made
+     * the secondaries miss the kernel's 1s bring-up window in
+     * start_core()/kernel.c and get reported as "N:FAIL" while running fine
+     * afterwards. The redistributor writes below take effect regardless, so
+     * poll briefly and move on.
+     */
+    for (volatile uint32_t i = 0; i < 1000; i++) {
         if (!(rd32(rd, GICR_WAKER) & GICR_WAKER_CHILDREN_ASLEEP))
             return;
     }
@@ -233,7 +243,11 @@ void gic_v3_init(void) {
             GICD_CTLR_ENABLE_G1NS);
     gicd_wait_rwp();
 
-    for (uint32_t c = 0; c < VIRT_CORES; c++) {
+    /* Wake one redistributor per core QEMU actually backs (PSCI probe,
+     * clamped to CPU_MAX_CORES), not a hardcoded count: -smp is a runtime
+     * knob and a fixed ceiling here silently capped IPIs at 4 cores. */
+    uint32_t cores = get_cpu_cores();
+    for (uint32_t c = 0; c < cores; c++) {
         redist_wake(c);
         redist_irq_enable(c, VIRT_IPI_IRQ);
         if (c == 0)
@@ -297,10 +311,10 @@ void gic_v3_eoi(uint32_t irq) {
 }
 
 void gic_v3_send_sgi(int core, int irq) {
-    if (core < 0 || core >= VIRT_CORES)
+    if (core < 0 || core >= (int)CPU_MAX_CORES)
         return;
     /*
-     * QEMU virt CPUs are MPIDR 0x0..0x3 (Aff0 = core index, Aff1 = 0),
+     * QEMU virt CPUs are MPIDR 0x0..N-1 (Aff0 = core index, Aff1 = 0),
      * so select the target through the Aff0 target-list bits.
      */
     uint64_t val = (1ULL << core) | ((uint64_t)(irq & 0xF) << 24);

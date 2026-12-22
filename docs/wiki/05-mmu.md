@@ -88,9 +88,15 @@ memory:  physical address 0x9ABF1000   (the real location)
 ```
 
 The translation rules live in the **page table**, maintained by the OS. The
-rules are **paged**: virtual memory is cut into fixed-size **pages** (EwokOS
-uses 4 KB), and the page table states "where each page maps, with what
+rules are **paged**: virtual memory is cut into fixed-size **pages**, and the
+page table states "where each page maps, with what
 permissions (readable / writable / executable / is EL0 access allowed)".
+
+The page size (`PAGE_SIZE`) is architecture-dependent: fixed 4KB on
+ARM32/x86/RISC-V; on AArch64 it is a build-time choice of 4/16/64KB (the
+`PAGE_SIZE` variable in each board's `kernel/config.mk`) — raspi5/8gen3/orin/
+machine.virt use 16KB, raspix is limited to 4KB. This chapter uses the 4KB
+granule as its example.
 
 This is how isolation happens: process A's page table simply contains no
 mapping for kernel memory — A has no road to get there even if it tries
@@ -99,7 +105,8 @@ mapping for kernel memory — A has no road to get there even if it tries
 ### AArch64's Four-Level Page Table
 
 AArch64 translates 48-bit virtual addresses with a **4-level page table**
-(directories nested in directories):
+(directories nested in directories; 4 levels with the 4KB/16KB granules,
+3 with 64KB — the diagram below uses 4KB as its example):
 
 ```
 48-bit virtual address:
@@ -128,8 +135,10 @@ and [mmu.h](../../kernel/kernel/include/mm/mmu.h):
 
 ```c
 #define KERNEL_BASE  0x4000000000ull   // 256GB mark: start of kernel virtual addresses
-// MMIO immediately follows the kernel's usable memory region
-#define MMIO_BASE    (KERNEL_BASE + MAX_USABLE_MEM_SIZE)
+// MMIO follows the kernel's usable memory region + the kmalloc window (AArch64)
+#define MMIO_BASE    (KERNEL_BASE + MAX_USABLE_MEM_SIZE + KMALLOC_MAX_SIZE)
+// 32-bit platforms (arm/x86/riscv) reserve no kmalloc window:
+//   MMIO_BASE = KERNEL_BASE + MAX_USABLE_MEM_SIZE
 ```
 
 The overall layout (AArch64):
@@ -201,7 +210,7 @@ load_boot_pgt:
     ldr x1, =MAIR1VAL
     msr mair_el1, x1     ; define memory attributes (normal memory cacheable / device memory not)
     msr ttbr0_el1, x0    ; load the page-table base address
-    msr tcr_el1, x0      ; configure the table format (4KB pages, 48-bit addresses...)
+    msr tcr_el1, x0      ; configure the table format (page granule, 48-bit addresses...)
     mrs x0, sctlr_el1
     ldr x1, =SCTLREL1VAL
     orr x0, x0, x1       ; M=1 (MMU on) + C=1 (data cache on) + I=1 (instruction cache on)
@@ -251,7 +260,7 @@ With page tables in place, someone must manage "which physical pages are
 free". EwokOS has two layers of allocators, each with its own job:
 
 1. **`kalloc`** ([kalloc.c](../../kernel/kernel/src/mm/kalloc.c)):
-   allocates in units of 4 KB physical pages, dedicated to allocating memory
+   allocates in units of physical pages (PAGE_SIZE), dedicated to allocating memory
    **for the page tables themselves** (because when mapping ordinary memory,
    the ordinary memory manager may not be ready yet);
 2. **`kmalloc`** ([kmalloc.c](../../kernel/kernel/src/mm/kmalloc.c)):
@@ -260,19 +269,20 @@ free". EwokOS has two layers of allocators, each with its own job:
 
 ### kalloc's Two-Tier Design: Whole Pages + 1KB Blocks
 
-If the kernel only wants one 128-byte struct, handing over a whole 4 KB page
-is wasteful. So besides "whole pages", `kalloc` maintains a **1 KB small
-block** mechanism:
+If the kernel only wants one 128-byte struct, handing over a whole page
+(4 KB or even 16 KB) is wasteful. So besides "whole pages", `kalloc` maintains
+a **1 KB small block** mechanism:
 
 ```
 kalloc
  ├─ whole-page path: _free_list_page — a linked list whose nodes hide at
  │            the start of each free page (the page is idle anyway, so its
  │            first 8 bytes serve as the "next free page" pointer)
- └─ small-block path: split a 4KB page into four 1KB blocks,
+ └─ small-block path: split a page into 1KB blocks (four per 4KB page,
+              sixteen per 16KB page),
               with split_page_meta_t recording "this page was split, which
               blocks are free" (free_mask); small requests come from here,
-              and once all 4 blocks return, the whole page is returned
+              and once all blocks return, the whole page is returned
 ```
 
 **The trick is "metadata reuses the free memory itself"**: the linked-list
@@ -294,6 +304,31 @@ It records **how many page tables currently reference each physical page**.
 Normally it's 1; `fork()`'s copy-on-write bumps it to 2 (parent and child
 sharing). This number is the sole evidence for the later "whoever writes
 first triggers the copy" verdict — used in Ch. 07.
+
+### Reserve Ranges and the Dedicated Page-Table Pool
+
+Two kinds of callers need *physically contiguous* runs: shm segments and
+`dma_alloc`. Their ranges (the shm range at the top of RAM, the low
+`sys_dma` window) are registered with `kalloc_reserve_range()` *before*
+the boot populate, so boot appends route each page in place and the
+whole-page free list is built directly as
+**[general | shm-reserve | dma-reserve]**: general allocation drains the
+general segment first and touches the reserves only as a last resort
+(shm before dma). This keeps unmovable kernel pages out of the ranges
+where compaction (Ch. 33) must be able to win a window.
+
+Page-table pages get an extra guard: a **dedicated pool**
+(`kalloc_pt_pool_init()`) carves `max(128, pages/128)` pages out of the
+general free-list head at boot and serves them through
+`kalloc_page_table()` / `kfree_page_table()`. Table pages are referenced
+through parent TABLE descriptors rather than leaf PTEs, so compaction
+cannot move them (`refs == 0`); keeping them in a fixed region means they
+never litter a compaction window. Pool pages stay permanently "busy" in
+the occupancy bitmap, so contiguous scans and compaction destinations
+never see them; a per-page ownership bitmap routes each free back to the
+pool or to the general allocator (a drained pool falls back to
+`kalloc_page()`). ARM32's tables are 1KB `kalloc1k` blocks and skip the
+pool.
 
 ### kmalloc: the Kernel Heap
 
@@ -392,6 +427,28 @@ process A's page table            process B's page table
 
 A process switch only swaps `TTBR0` (the lower-half page-table base); the
 kernel part doesn't move a hair.
+
+### Where the Root Table Comes From: vm_root_alloc and the ASID
+
+The root table is allocated on demand per process. `proc_init_space()`
+in [proc.c](../../kernel/kernel/src/proc.c) claims it with
+`vm_root_alloc()`:
+
+- On most arches `PAGE_DIR_SIZE == PAGE_SIZE`, so one page is the whole
+  root; it comes from the dedicated page-table pool
+  (`kalloc_page_table()`, §5.7) and returns there on exit.
+- ARM32's L1 table is 16KB and TTBR demands it be **aligned to its own
+  size**; that multi-page run still comes from `kalloc_contig`, which
+  only guarantees page alignment, so the run claims a few alignment-slack
+  pages and aligns the table inside the run.
+
+The same call allocates the space's **ASID** from a 128-slot bitmap
+(`asid_alloc()`); a fresh ASID is flushed (`flush_tlb_asid()`) so nothing
+from its previous owner lingers. When the process exits, the funeral path
+frees the root run (`vm_root_free()`) and returns the ASID (`asid_free()`).
+If the bitmap is exhausted the space gets ASID 0, which routes the switch
+through a full local TLB flush — correct, just slower — so there is no hard
+cap on live address spaces (Ch. 23 covers the TLB side).
 
 ### At Runtime: How Memory Grows on Demand
 

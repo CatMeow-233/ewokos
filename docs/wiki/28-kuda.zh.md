@@ -32,6 +32,7 @@ KUDA 让 CUDA driver API 代码在 EwokOS 上**源码级原样**编译运行：�
 | 模块加载与函数查询 | [`projects/kuda/libs/kuda/src/module.c`](../../projects/kuda/libs/kuda/src/module.c) |
 | 发射校验与参数打包 | [`projects/kuda/libs/kuda/src/launch.c`](../../projects/kuda/libs/kuda/src/launch.c) |
 | 显存 / 流 / occupancy 包装 | [`mem.c`](../../projects/kuda/libs/kuda/src/mem.c)、[`stream.c`](../../projects/kuda/libs/kuda/src/stream.c)、[`occupancy.c`](../../projects/kuda/libs/kuda/src/occupancy.c) |
+| CUDA 兼容 graph（建图、捕获、实例化、回放） | [`projects/kuda/libs/kuda/src/graph.c`](../../projects/kuda/libs/kuda/src/graph.c)——专章 [32](32-kuda-graph.zh.md) |
 | 内置 CPU 模拟后端 | [`projects/kuda/libs/kuda/src/backend_sim.c`](../../projects/kuda/libs/kuda/src/backend_sim.c) |
 | 模拟模块描述符格式 | [`projects/kuda/libs/kuda/include/kuda_sim.h`](../../projects/kuda/libs/kuda/include/kuda_sim.h) |
 | 弱符号 BSP 兜底 | [`projects/kuda/libs/kuda/src/bsp_default.c`](../../projects/kuda/libs/kuda/src/bsp_default.c) |
@@ -40,6 +41,10 @@ KUDA 让 CUDA driver API 代码在 EwokOS 上**源码级原样**编译运行：�
 | 宿主端算子镜像生成器 | [`hardwares/qcom/8gen3/system/libs/kuda/tools/generate.c`](../../hardwares/qcom/8gen3/system/libs/kuda/tools/generate.c) + `shaders/*.comp` |
 | 板级测试/基准应用 | [`hardwares/qcom/8gen3/system/libs/kuda/test/vec_add.c`](../../hardwares/qcom/8gen3/system/libs/kuda/test/vec_add.c) |
 | GA10B 对 cubin/QMD 的复用 | [`hardwares/nvidia/orin.nano/system/libs/ga10b/ga10b_compute.c`](../../hardwares/nvidia/orin.nano/system/libs/ga10b/ga10b_compute.c) |
+| raspi5 VideoCore VII KUDA BSP | [`hardwares/raspi5/system/libs/kuda/src/backend.c`](../../hardwares/raspi5/system/libs/kuda/src/backend.c)、[`image.c`](../../hardwares/raspi5/system/libs/kuda/src/image.c) |
+| `ops.v3d` 镜像格式 | [`hardwares/raspi5/system/libs/kuda/include/v3d_kuda_image.h`](../../hardwares/raspi5/system/libs/kuda/include/v3d_kuda_image.h) |
+| raspi5 板级测试 / graph 测试 | [`hardwares/raspi5/system/libs/kuda/test/vec_add.c`](../../hardwares/raspi5/system/libs/kuda/test/vec_add.c)、[`test/graph.c`](../../hardwares/raspi5/system/libs/kuda/test/graph.c) |
+| raspi5 上板流程与实测结果 | [`raspi5-kuda-step-by-step.zh.md`](../benchmark/raspi5-kuda-step-by-step.zh.md) |
 | 板级测试流程与实测结果 | [`q8b-kuda-test-flow.md`](../../hardwares/qcom/8gen3/docs/q8b-kuda-test-flow.md)、[`q8b-kuda-gemv-optimization.md`](../../hardwares/qcom/8gen3/docs/q8b-kuda-gemv-optimization.md)、[`q8b-rebuild-llm-report-20261201.md`](../../hardwares/qcom/8gen3/docs/q8b-rebuild-llm-report-20261201.md) |
 
 ---
@@ -58,13 +63,31 @@ KUDA 让 CUDA driver API 代码在 EwokOS 上**源码级原样**编译运行：�
 | 发射 | `kuLaunchKernel`（`kernelParams` 与 `extra` 两种形式都支持） |
 | 流 / 事件 | 创建/销毁/同步/查询、`kuStreamWaitEvent`、`kuEventRecord/ElapsedTime` |
 | Occupancy（占用率） | `kuOccupancyMaxActiveBlocksPerMultiprocessor[WithFlags]`、`kuOccupancyMaxPotentialBlockSize[WithFlags]` |
+| Graph | `kuGraphCreate/Destroy/AddKernelNode/AddEmptyNode/AddDependencies/GetNodes/KernelNodeSetParams/Instantiate/ExecDestroy/Launch`、`kuStreamBeginCapture/EndCapture/IsCapturing/GetCaptureInfo`——见 [32 KUDA Graph](32-kuda-graph.zh.md) |
 | 错误 | `kuGetErrorString`、`kuGetErrorName` |
 
 平名别名（`#define kuMemAlloc kuMemAlloc_v2`……）与 NVIDIA 头文件一致，
 所以既有 driver API 源码只需改前缀。
 
-**刻意不实现**（头文件里写明）：PTX JIT（离线用 `nvcc -cubin` 编译）、
-array/纹理、图形互操作、统一/托管内存、IPC 句柄、CUDA graph。
+**刻意不实现**（头文件里写明）：PTX JIT（离线用自研 `kudacc` 或
+`nvcc -cubin` 编译）、array/纹理、图形互操作、统一/托管内存、IPC 句柄。
+CUDA graph **已实现**——完整的 `cuGraph*` driver API 面加流捕获，无
+graph 路径的后端诚实返回 `NOT_SUPPORTED` 降级；见专章
+[32 KUDA Graph](32-kuda-graph.zh.md)。
+
+排除 PTX JIT 是**范围决策而非缺项**：KUDA 的工作负载是封闭的推理算子集，
+一次离线 `kudacc`/`nvcc` 编译即以 `kfatbin` 覆盖全部目标家族；而 PTX 作为
+NVIDIA 虚拟 ISA，对 Adreno、V3D 与 RVV 后端毫无意义。运行时 PTX 路径只会
+在设备上重复建设离线编译器，徒增加载延迟与常驻编译器内存而无收益。这也
+不是全 OS 层面对 JIT 的否定：EwokOS 其他层的动态工作负载（着色器、
+JavaScript）仍走 on-device JIT。
+
+自研替代编译器 kudacc 已远超起步阶段（见 28.8 与
+[31 kudacc](31-kudacc.zh.md)）：在 GA10B（Orin Nano）上其编译的算子集已
+对照 nvcc 参考档板级验证逐位一致，并驱动连贯的 LLM 解码约 19 tok/s；
+在 raspi5（VideoCore VII）上编译出的 V3D 算子镜像已通过板上正确性套件
+并驱动量化 LLM 解码（28.6）；Adreno 690 一侧设备数值等价已板级签核
+（68 核 q8b 镜像贪心 id 与 generate.c 基线逐位一致，pp/tg 追平并反超基线）。
 
 **与 NVIDIA 的已声明偏差**：当前上下文是*进程级*而非线程级；库不是线程
 安全的；销毁上下文会连带释放其模块、流、事件与显存（CUDA 把这些留给调用者）。
@@ -80,7 +103,9 @@ array/纹理、图形互操作、统一/托管内存、IPC 句柄、CUDA graph�
         ▼
  libkudabsp.a  (hardwares/<vendor>/<hw>/system/libs/kuda —— 每机器一份)
    二进制镜像解析、设备模型、硬件提交、算子集
-   今天: hardwares/qcom/8gen3 (Adreno 690)
+   今天: qcom/8gen3 (Adreno 690)、nvidia/orin.nano (GA10B)、
+         spacemit/k3 (A100 RVV)、raspi5 (VideoCore VII V3D 7.1)、
+         zhihe/a210 (TORQ RVV)
 ```
 
 核心只通过 `struct kuda_backend` 虚表与后端对话——覆盖 probe、设备查询、
@@ -227,17 +252,97 @@ Q8B（Adreno 690）上的实测（来自上文链接的板级报告）：
 跑在 42–45 GB/s，对照 46.69 GB/s 的流式参照，剩余的每 step 差距在报告里
 逐项列明。
 
-## 28.6 GA10B：共用的 cubin/QMD 机器
+## 28.6 GA10B：共用的 cubin/QMD 机器与 Orin KUDA BSP
 
-在 Orin Nano 上，KUDA 故事目前是 **M1 计算路径**而非 KUDA BSP：
 `ga10b_compute.c` 解析真实 nvcc sm_87 cubin（CUDA binary，CUDA 二进制
 模块），用来自 `projects/kuda` 的宿主验证过的 cubin 解析器与 QMD（Queue
 Meta Data，队列元数据）v3.0 构建器发射（其头注释点名
 `libs/kuda/src/cubin.c`、`qmd.c`），并共用 KUDA 核心也在用的 cbank0 参数
 窗口约定（`param_base` 0x160）。`vectorAdd` 已板级验证
-（[27.5](27-gpu.zh.md)）。GA10B 的 `libkudabsp.a` 将来插进同一张虚表即可，
-无需动核心；在那之前，Orin 上的 KUDA 应用跑 CPU 模拟器——任何没有 BSP
-的机器也都如此。
+（[27.5](27-gpu.zh.md)）。
+
+在 Orin Nano 上，这套机器现在已被真正的 **KUDA BSP** 包装
+（[`hardwares/nvidia/orin.nano/system/libs/kuda/src/backend.c`](../../hardwares/nvidia/orin.nano/system/libs/kuda/src/backend.c)）：
+它在 `ga10b` 驱动之上填充与 Adreno BSP 相同的后端虚表，包括 graph
+回调——实例化为每个节点预构建 QMD 模板，graph exec 以一次门铃回放整个
+批次（[32.6](32-kuda-graph.zh.md)）。没有任何 BSP 的机器上，KUDA 应用
+仍跑内置 CPU 模拟器。
+
+### SpacemiT K3 RVK 路径：A100 核上的编译型 CUDA
+
+K3 BSP
+（[`k3_kuda_backend.c`](../../hardwares/spacemit/k3/system/libs/kuda/src/k3_kuda_backend.c)）
+增加了第三个硬件家族：它加载 **kudacc 编译的 `.rvk` / `.kfatbin`
+模块**——RV64+RVV PIC（Position-Independent Code，位置无关代码）镜像，
+`rvk_image` ABI v5——并在 8× A100 AI 核（RVV 1.0 VLEN=1024 + SpacemiT
+IME2 矩阵扩展）上执行。内核从板卡 FDT 发现 A100 TCM（Tightly-Coupled
+Memory，紧耦合内存）窗口并允许用户态映射；BSP 另带 IME2 权重 tile
+缓存。ABI v5 的 `hw_caps` 让新镜像在加载时探测 IME2，配旧 BSP 时回退
+到纯 RVV。`k3_rvk_check` 在板上验证算子集（逐算子误差检查 + 8× A100
+微基准，`K3_RVK_CHECK_ALL_PASSED`），`projects/llm` 已在同一批编译
+模块上跑 GGUF 推理。构建/QEMU/上板流程见
+[K3 快速上手](../../hardwares/spacemit/k3/docs/QUICKSTART.zh.md)；
+编译器一侧见 [31.2](31-kudacc.zh.md) 的 RISC-V 分支。
+
+### raspi5 V3D 路径：VideoCore VII 上 kudacc 编译的 QPU kernel
+
+raspi5 BSP
+（[`backend.c`](../../hardwares/raspi5/system/libs/kuda/src/backend.c)）
+把 VideoCore VII 的 **V3D 7.1** 计算块加为第四个硬件家族，走与 Adreno BSP
+及 OpenCL/Vulkan 计算路径相同的 `g2dd` / `g2dclient` CL 传输
+（[27.4](27-gpu.zh.md)）。
+
+**探测与设备模型。** `v3d_probe` 要求 `g2d_get_version() == 71`
+（`V3D_ENABLE=0` 强制走 CPU 模拟器）。设备模型如实报告 CSD 形态：
+每 block 256 线程、warp 尺寸 16（QPU lane）、**零共享内存**（CL 路径
+拒绝）、4 个 SSBO binding 点、总量 8 GB。
+
+**算子镜像：`ops.v3d`。** BSP 消费 `KVD7` magic 的镜像
+（[`v3d_kuda_image.h`](../../hardwares/raspi5/system/libs/kuda/include/v3d_kuda_image.h)）：
+一个头、每 kernel 一条记录（名字、`local_size`、`param_base` 0x160 的参数
+窗口、指针序号、标量→uniform dword 映射、`rows_per_group`、`grid_stride`、
+spill 尺寸），以及纯 compute 的 QPU 程序 blob。镜像由 **kudacc 自己编译**
+（`kudacc --target raspi5`，见 [31.2](31-kudacc.zh.md)）：同一份
+`ops/*.cu` 源码，经共享 `pglcompiler` 前端与本机的 `v3dcompiler`
+（NIR → V3D 7.1 QPU）。超出 V3D CL 子集的 kernel（共享内存、warp shuffle、
+>4 个指针、>256 线程）在编译期带明确提示被略去——出货镜像含 39 个 kernel
+（37 核基础集，加上两个 q6k pad 布局整字加载孪生核 `q6k_gemvw`/`q6k_roww`）。
+
+**发射：同步，带 grid 折叠。** 与 Adreno 的延迟 ring 不同，V3D CSD 引擎
+是同步提交/等待引擎——每次 `g2d_cl_dispatch` 都跑到底，且本机的 `bsp_cl`
+不带 `BSP_CL_DEFERRED`，所以后端从不使用 batch/defer 服务。记录里内置
+两个发射形状杠杆：
+
+- `rows_per_group`——无论调用者选了什么 grid，launcher 都按行数一遍
+  覆盖来定 grid；
+- `grid_stride`（源码里的 `// v3d_grid_stride` pragma）——CSD 每个
+  workgroup 收约 0.9 µs 的固定建立开销，所以 grid-stride kernel 的
+  dispatch 被折叠到 `V3D_GS_MAX_WG = 24` 个常驻 workgroup（每 QPU 2 个
+  × 12 QPU）。vec_add 扫描实测折叠后约 8.9 GB/s，对照不折叠的数千
+  workgroup 发射约 2.5 GB/s。
+
+`gridDim`/`blockDim` 走**普通 uniform**（`u_gdim*`/`u_bdim*`）：CSD 的
+QUNIFORM 解释器没有 num-workgroups 槽位，所以记录携带它们反射出的 dword
+偏移，launcher 每次发射打包重整后的 grid / 烘焙的 block 形状。程序在首次
+发射时惰性上传，驻留在客户端 LRU（12 个）里，因为守护进程的程序缓存是
+很小的共享资源（16 槽，还要分光栅客户端）。显存来自与 Adreno BSP 相同的
+64 MB 物理连续 shm 池（零拷贝；`KUDA_V3D_POOL=1` 让每笔分配都走池）。
+graph 回调已填充：回放走同一条 `v3d_launch` dispatch
+（[32](32-kuda-graph.zh.md)）。
+
+**已板级验证。** `/bin/kuda_vec_add` 把子集算子集与独立 CPU 参照对拍
+——含 q6k pad 整字加载孪生核的 15 个差分用例（结尾
+`RASPI5 V3D KUDA vec_add PASS`），`/bin/kuda_graph` 打印
+`RASPI5_V3D_GRAPH_OK`，`projects/llm` 已在同一镜像上跑 GGUF 推理：
+`llm --selftest` 在 14 个模型家族上 **0 FAIL / 504 PASS**。引擎在上传时把
+Q6_K 权重重排为 212 字节 4 对齐块布局（`LLM_Q6PAD=0` 可回退），q6k 整字
+加载核因此流式达 **1.06 GB/s，对逐字节的 0.43**——小合成模型解码在重排后
+约 15.5 tok/s，多核 CSD 发射窗口（`csdsgid`，默认开启）后约 **18.6 tok/s**，
+kudacc 字索引修复 + attention 在线 softmax 后现约 **23.4 tok/s**
+（prefill 约 39.1）。流式 `vec_add` 多核发证实测约 11.1 GB/s。
+构建/SD/上板流程与完整测量日志（q4k 整字加载 + affine 因子分解的 A/B、
+q6k 212 字节 pad 重排、`csdsgid`，以及编译器修复 + 在线 softmax）见
+[raspi5 KUDA 分步指南](../benchmark/raspi5-kuda-step-by-step.zh.md)。
 
 ## 28.7 动手试试
 
@@ -268,7 +373,110 @@ KUDA_Q8B_SYNC=1 ...                       # 同步发射（调试/A-B）
 `ADRENO_ENABLE`（或机器没有 BSP）时，`kuInit` 透明落到模拟器，同一份
 源码照样跑。
 
+构建与运行（raspi5）：
+
+```sh
+# 核心 + BSP + ops.v3d（IMAGE 规则先构建宿主 kudacc，再用
+# --target raspi5 编译 projects/kuda/scripts/ops_all.cu）
+make -C hardwares/raspi5/system/libs/kuda ARCH=aarch64 HW=raspi5
+make -C hardwares/raspi5/system/libs/kuda ARCH=aarch64 HW=raspi5 test
+# 板上（g2dd 已运行，V3D 7.1）：
+kuda_vec_add /lib/kuda/ops.v3d            # 正确性 + 性能 harness
+kuda_graph                                # 打印 RASPI5_V3D_GRAPH_OK
+llm --selftest /lib/kuda/ops.v3d          # 14 家族 GPU vs double 门禁
+```
+
+该层的第一个框架级消费者是 PyTorch 兼容推理子集（`projects/PyTorch`）：
+普通 `torch` Python 代码在 CPython 3.12 移植上经同一族算子 dispatch ——
+见 [29 KUDA 上的 PyTorch](29-pytorch.zh.md)。
+
+## 28.8 kudacc：自研的 nvcc 兼容设备编译器
+
+以上各节消费的都是*预构建*的算子镜像：`generate.c` 为 Adreno BSP 编译
+手写的 `shaders/*.comp`，GA10B 路径则解析 nvcc 或 kudacc 产出的 cubin。
+[`projects/kudacc`](../../projects/kudacc/README.md) 把这两个外部依赖都
+去掉：它把 CPU 模拟器当作 C 孪生体编译的**同一份单源 `.cu` kernel**
+（`projects/kuda/libs/kuda/ops/*.cu`）直接编译成各平台 GPU 二进制，
+**既不需要 NVIDIA 工具链，也不需要手写的 `kernel_spec[]` 表**。
+**状态：GA10B 已板级验证，raspi5 已板级验证，Adreno 690 已板级签核，
+RV64+RVV 已经 QEMU 与 K3 板级验证**——编译出的算子集在
+Orin Nano 上对照 nvcc 参考档逐位一致（opseq），Llama 解码约 19 tok/s；
+raspi5 上 V3D 镜像通过板上正确性套件并驱动量化 LLM 解码（28.6）；
+Adreno 690 一侧设备数值等价已板级签核（68 核镜像贪心 id 逐位一致、
+pp/tg 追平并反超基线，真模型速度待测）；RV 路径
+（`kudacc-rv`）通过 VLEN=1024/256 的 QEMU 验证加 K3 A100 核上的
+`k3_rvk_check`，GGUF LLM 推理已跑在编译产物上；
+当前验证状态详见 [31 kudacc](31-kudacc.zh.md)。
+
+```
+.cu ── host cc -E -nostdinc（include/ 桩头文件）
+    ── kfe        CUDA C 解析器（fork 自 opencl clc）→ AST
+    ── codegen    逐 kernel 的 GLSL ES 3.10 compute + kmeta 旁车
+    ── kudacc-nv  pglcompiler FE + nvcompiler     → sm_87 SASS → cubin
+    ── kudacc-qc  pglcompiler FE + adrenocompiler → ir3/a6xx  → Adreno 镜像
+    ── kudacc-v3d pglcompiler FE + v3dcompiler    → V3D 7.1 QPU → v3d 镜像
+    ── kudacc-rv  RV64/RVV C99 codegen + 交叉 cc + ld.lld → .rvk PIC 镜像
+    ── kfatbin 打包 {sm_87 条目, adreno 条目, v3d 条目, rvk 条目}
+libkuda：按后端 arch 探测/选择 kfatbin → 既有 module_load_image 路径
+```
+
+**一个前端、四个后端、一个容器。** 驱动器
+（[`src/driver.c`](../../projects/kudacc/src/driver.c)）照搬 nvcc 的 phase
+设计：用 freestanding 桩头文件预处理、用 `kfe` 解析 CUDA、产出 GLSL
+ES 3.10 加一份二进制元数据旁车（[`src/kmeta.h`](../../projects/kudacc/src/kmeta.h)），
+再为每个目标 spawn 一个后端可执行文件。后端之所以是**独立可执行文件**，
+是因为 `nvcompiler`、`adrenocompiler` 与 `v3dcompiler` 各自定义了
+`pglc_*` 契约符号，无法链进同一个二进制。它们从不重新解析 CUDA：而是把
+内嵌的 GLSL 经
+共享的 `pglcompiler` 前端编译，把标量 uniform（`p<ordinal>`）反射到 dword
+偏移、重映射 SSBO binding，再打包产物。RV 后端（`kudacc-rv`）跳过
+GLSL 阶段，改发射 freestanding 的 RV64/RVV C99（见 [31.2](31-kudacc.zh.md)）。
+默认输出是含各目标条目的
+`.kfatbin`；`libkuda` 在加载时按当前后端 arch 选择匹配的那一个，于是
+一份镜像能在 Orin Nano、8gen3、raspi5 与 SpacemiT K3 上跑。
+
+**gridDim / blockDim 无需升级格式。** codegen 把 `gridDim` 发射为
+`u_gdimx/y/z` uniform，把 `blockDim` 发射为 `u_bdimx/y/z` 运行时 uniform。
+nv 与 qc 后端把 `u_gdim` 的 load 重写成 `load_num_workgroups`，各自从
+launcher 早已填好的 dispatch grid 读取——nv 读 QMD 的 grid 字段
+（`c[0][0x0c]`），qc 读 ir3 的 `IR3_DP_CS(num_work_groups_x)` 驱动参数
+（由 `g2dd` 守护进程在每次 dispatch 时填入，见 `adreno_3d.c`）。v3d 后端
+保留它们为普通 uniform（CSD 没有 num-workgroups QUNIFORM），由 launcher
+每次发射打包数值。这复用了两个 GPU 目标上*既有*的 grid 字段：无需改 Adreno
+记录格式、无需改发射路径，`generate.c` 的 v1 镜像也照旧加载。
+
+**构建、测试、使用**（仅宿主 clang/gcc；不属于 EwokOS 镜像）：
+
+```sh
+make -C projects/kudacc            # bin/kudacc + kudacc-nv + kudacc-qc + kudacc-v3d + kudacc-rv
+make -C projects/kudacc test       # 宿主套件: kfe / scope / codegen / pack
+make -C projects/kudacc check-ops  # 对各 GPU 目标编译 ops_all.cu + 校验产物
+# 重新生成出货的多 arch 镜像：
+projects/kuda/scripts/build_kfatbin.sh   # → projects/kuda/cubin/ops.kfatbin
+```
+
+`check-ops` 在真实 ops TU（33 个 kernel，0 个 TU 失败）上跑完整流水线，
+并把每个产物对照其加载器契约校验：`verify_multi` 用**真实的**
+`projects/kuda` `cubin_parse` 解析 cubin；`verify_q8b` 把 Adreno 镜像对照
+`image.c q8b_module_parse` 的精确结构契约校验；`verify_v3d` 镜像 raspi5
+加载器的校验，并把 V3D 子集策略与旁车双向交叉核对。Adreno 上的设备数值
+等价已板级签核（2026-12-17，68 核镜像贪心 id 与基线逐位一致，见 31 章）；
+v3d 镜像已在 raspi5 上板级验证（28.6）。
+
+CLI 从第一天起就是 nvcc 形态（`-o/-I/-D/-U/-E/-std/-arch=sm_87/-gencode/
+-cubin/-fatbin`，外加
+`--target qcom8gen3|orin.nano|raspi5|riscv64|spacemit.k3|all` 扩展）；
+改变语义的 flag（`-use_fast_math`、`--fmad=false`……）与宿主阶段 flag（`-c`、
+`-rdc=true`、`-ptx`……）都带诊断信息拒绝。**M1** 是对整个在树 `extern "C"`
+C 风格子集的设备编译（无模板/WMMA/double）；**M2** 加入宿主编译与
+`<<<grid,block,smem,stream>>>` 到 `kuLaunchKernel` 的 lowering；**M3** 经
+同一 GLSL 阶段长出模板、fp16、`-ptx`、WMMA 与更多 arch。完整 CLI 矩阵
+与里程碑细节见 [kudacc README](../../projects/kudacc/README.md)；专章
+[31 kudacc](31-kudacc.zh.md) 逐阶段走查这套统一编译架构（附图）及其
+当前开发/验证状态。
+
 ---
 
 回到 [27 主流平台的 GPU 支持](27-gpu.zh.md) 看同一套栈的图形侧；
+CUDA 兼容 graph 特性有专章 [32 KUDA Graph](32-kuda-graph.zh.md)；
 不认识的缩写请查[术语表](99-glossary.zh.md)。

@@ -155,6 +155,9 @@ void sbi_remote_sfence_vma_asid(const unsigned long *hart_mask,
 				unsigned long asid);
 #endif
 void sbi_set_timer(uint64_t stime_value);
+long sbi_hart_start(unsigned long hartid, unsigned long start_addr,
+		    unsigned long priv);
+long sbi_hart_status(unsigned long hartid, long *status);
 long sbi_get_spec_version(void);
 int sbi_get_impl_id(void);
 int sbi_get_impl_version(long *version);
@@ -163,5 +166,7 @@ int sbi_get_mvendorid(long *mvendorid);
 int sbi_get_marchid(long *marchid);
 int sbi_get_mimpid(long *mimpid);
 void sbi_srst_reset(unsigned long type, unsigned long reason);
+/* weak:板级可覆盖 panic 之后的复位类型(默认 SHUTDOWN) */
+unsigned long arch_panic_reset_type(void);
 
 #endif

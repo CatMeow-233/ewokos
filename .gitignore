@@ -1,10 +1,14 @@
 *.o
+.hw-current
 *.swp
 *_data.c
 .DS_*
 kernel*.img
 root*.img
 kernel*.elf
+porting.qemu/efi/BOOTAA64.EFI
+porting.qemu/efi/kernel.bin
+porting.qemu/efi/initramfs.img
 kernel*.asm
 system/build
 .vscode/settings.json
@@ -35,3 +39,5 @@ system/network/libs/openssl/demos/**/*.pem
 system/basic/libs/dl/aarch64/gen/dl_export.c
 system/basic/libs/dl/arm/gen/dl_export.c
 system/basic/libs/dl/x86/gen/dl_export.c
+system/basic/libs/dl/riscv/gen/dl_export.c
+system/basic/libs/dl/arm/gen/dl_export.c

@@ -55,6 +55,13 @@ void flush_tlb(void) {
     __flush_tlb();
 }
 
+/* Data-page maintenance for the RCU rendezvous: publish the D-cache and
+ * drop translations (hardware-broadcast on SMP v7); no I-cache sweep. */
+void flush_tlb_local(void) {
+    flush_dcache();
+    __flush_tlb();
+}
+
 void flush_tlb_nosweep(void) {
     /*
      * The <kernel/system.h> contract for the "nosweep" fast path assumes
@@ -89,6 +96,13 @@ void dcache_flush_range(const void* start, uint32_t size) {
     if(size == 0)
         return;
     __dcache_flush_poc_range((uint32_t)start, (uint32_t)start + size);
+}
+
+int arch_cache_op(const void* start, uint32_t size, uint32_t op) {
+    (void)start;
+    (void)size;
+    (void)op;
+    return -1;
 }
 
 void flush_tlb_addr(ewokos_addr_t addr) {

@@ -398,8 +398,15 @@ static void do_dup(vdevice_t* dev, int from_pid, proto_t *in, proto_t* out, void
  * Only do_read/do_write use this: do_read_block's client still allocates an
  * ephemeral IPC_PRIVATE segment per call (new id each time), so caching there
  * would never hit and would just pin dead segments.
+ *
+ * Slots are few and cold entries are dropped: every cached slot pins a whole
+ * client bounce segment in the kernel, so a wide cache with no idle release
+ * turned an idle board's shm into hundreds of MB of empty transfer buffers.
  */
-#define SHM_CACHE_NUM 16
+#define SHM_CACHE_NUM 4
+/* an entry untouched for this many requests is cold: detach it so a dead
+   client's segment can die instead of being pinned by a warm-looking cache */
+#define SHM_CACHE_COLD 64
 typedef struct {
     int32_t  shm_id;
     void*    addr;
@@ -431,6 +438,20 @@ static void* shm_cache_get(int32_t shm_id) {
         return NULL;
 
     pthread_mutex_lock(&_shm_lock);
+    /* drop cold unpinned entries first: a cached mapping holds a kernel ref
+       on the client's segment, so dead clients' buffers die only once the
+       cache lets go (request-count aged, no clock syscall on the IO path) */
+    for(int i=0; i<SHM_CACHE_NUM; i++) {
+        if(_shm_cache[i].addr != NULL && _shm_cache[i].pins == 0 &&
+                (_shm_cache_tick - _shm_cache[i].lru) > SHM_CACHE_COLD) {
+            void* cold = _shm_cache[i].addr;
+            _shm_cache[i].addr = NULL;
+            _shm_cache[i].shm_id = -1;
+            pthread_mutex_unlock(&_shm_lock);
+            shmdt(cold);
+            pthread_mutex_lock(&_shm_lock);
+        }
+    }
     int free_i = -1, lru_i = -1;
     uint32_t lru_min = 0xffffffff;
     for(int i=0; i<SHM_CACHE_NUM; i++) {
@@ -501,6 +522,10 @@ static void do_read(vdevice_t* dev, int from_pid, proto_t *in, proto_t* out, voi
     int32_t rd = -1;
 
     proto_read_to(in, &seed_info, sizeof(fsinfo_t));
+    /* appended after fsinfo so older clients/servers stay compatible */
+    uint64_t bphys = 0;
+    if(in->size > in->offset)
+        bphys = (uint64_t)proto_read_int64(in);
     if(dev_fetch_file_seeded(fd, from_pid, node, &seed_info, &finfo) != 0) {
         PF->addi(out, -1);
         return;
@@ -513,7 +538,13 @@ static void do_read(vdevice_t* dev, int from_pid, proto_t *in, proto_t* out, voi
 
     if(dev != NULL && dev->read != NULL) {
         void* buf;
-        if(shm_id == -1) {
+        if(bphys != 0) {
+            /* the device fills the caller's own DMA buffer; this process
+             * never dereferences buf, it only needs to be non-NULL */
+            static char zc_dummy;
+            buf = &zc_dummy;
+        }
+        else if(shm_id == -1) {
             if(size > READ_BUF_SIZE)
                 buf = malloc(size);
             else
@@ -527,12 +558,16 @@ static void do_read(vdevice_t* dev, int from_pid, proto_t *in, proto_t* out, voi
             PF->addi(out, -1);
         }
         else {
-            rd = dev->read(dev, fd, from_pid, &finfo, buf, size, offset, p);
+            if(bphys != 0 && dev->read_phys != NULL)
+                rd = dev->read_phys(dev, fd, from_pid, &finfo, buf, bphys,
+                        size, offset, p);
+            else
+                rd = dev->read(dev, fd, from_pid, &finfo, buf, size, offset, p);
             PF->addi(out, rd);
             if(rd > 0) {
                 if(rd > size)
                     rd = size;
-                if(shm_id == -1) {
+                if(shm_id == -1 && bphys == 0) {
                     PF->add(out, buf, rd);
                 }
             }
@@ -541,7 +576,7 @@ static void do_read(vdevice_t* dev, int from_pid, proto_t *in, proto_t* out, voi
             }
 
             /* cached shm stays mapped; only free the malloc fallback */
-            if(shm_id == -1 && buf != buffer)
+            if(shm_id == -1 && bphys == 0 && buf != buffer)
                 free(buf);
         }
         if(shm_id != -1)
@@ -583,7 +618,21 @@ static void do_write(vdevice_t* dev, int from_pid, proto_t *in, proto_t* out, vo
     }
     */
     
-    if(dev != NULL && dev->write != NULL) {
+    if(dev != NULL && shm_id == -2 && dev->write_phys != NULL) {
+        /* zero-copy: the device reads the caller's DMA buffer directly */
+        size = proto_read_int(in);
+        uint64_t bphys = (uint64_t)proto_read_int64(in);
+        static char zc_dummy;
+        int wr2 = dev->write_phys(dev, fd, from_pid, &finfo, &zc_dummy,
+                bphys, size, offset, p);
+        finfo.state |= FS_STATE_CHANGED;
+        dev_update_file(fd, from_pid, &finfo);
+        PF->addi(out, wr2);
+        PF->add(out, &finfo, sizeof(fsinfo_t));
+        if(wr2 < 0)
+            PF->addi(out, errno);
+    }
+    else if(dev != NULL && dev->write != NULL) {
         void* data;
         if(shm_id == -1)
             data = proto_read(in, &size);
@@ -787,15 +836,22 @@ static void do_unlink(vdevice_t* dev, int from_pid, proto_t *in, proto_t* out, v
     }
     
     /* unlink/rmdir permission is controlled by the containing directory,
-     * not by the mode of the entry being removed (Git objects are 0444). */
+     * not by the mode of the entry being removed (Git objects are 0444).
+     * uid 0 bypasses the directory gate (POSIX can_write_any_file): this
+     * also keeps root able to unlink when the parent walk is unavailable
+     * for a mounted filesystem's nodes. */
     fsinfo_t dir_info;
-    if(vfs_get_parent_by_node(info.node, &dir_info) != 0 ||
+    int have_dir = (vfs_get_parent_by_node(info.node, &dir_info) == 0);
+    procinfo_t caller;
+    int is_root = (proc_info(from_pid, &caller) == 0 && caller.uid <= 0);
+    if(!is_root &&
+            (!have_dir ||
             vfs_check_access(from_pid, &dir_info, W_OK) != 0 ||
-            vfs_check_access(from_pid, &dir_info, X_OK) != 0) {
+            vfs_check_access(from_pid, &dir_info, X_OK) != 0)) {
         PF->addi(out, -1)->addi(out, EPERM);
         return;
     }
-    if((dir_info.stat.mode & S_ISVTX) != 0) {
+    if(have_dir && (dir_info.stat.mode & S_ISVTX) != 0) {
         procinfo_t procinfo;
         if(proc_info(from_pid, &procinfo) != 0 ||
                 (procinfo.uid > 0 && procinfo.uid != dir_info.stat.uid &&
@@ -1457,7 +1513,25 @@ int device_run(vdevice_t* dev, const char* mnt_point, int mnt_type, int mode, bo
         ipc_flags |= IPC_MULTI_TASK;
     }
 
-    ipc_serv_run(handle, device_handled, dev, ipc_flags);
+    /*
+     * A refused SYS_IPC_SETUP (the kernel could not give the handler its
+     * stack) means ipc_ready() was never announced. Falling into the loop
+     * below would leave this process alive but unreachable, and whoever
+     * started the driver - ipcserv in init.rd - sits in ipc_wait_ready() on
+     * a live pid forever: the boot stops on that line with nothing logged.
+     * Say so, undo the mount and return, so the caller exits and the waiter
+     * sees the pid go away. No retry here: the refusal is not transient from
+     * this process's point of view.
+     */
+    if(ipc_serv_run(handle, device_handled, dev, ipc_flags) != 0) {
+        klog("device_run: ipc setup refused, %s is not served\n",
+                mnt_point != NULL ? mnt_point : "(no mount point)");
+        if(mnt_point != NULL && dev->umount != NULL)
+            dev->umount(dev, dev->mnt_info.node, dev->extra_data);
+        vfs_umount(dev->mnt_info.node);
+        _files_hash = NULL;
+        return -1;
+    }
 
     int res = 0;
     if(dev->mounted != NULL)

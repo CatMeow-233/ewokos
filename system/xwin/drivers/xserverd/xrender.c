@@ -5,6 +5,7 @@
 #include <x/xwm.h>
 #include "xrender.h"
 #include "xwin.h"
+#include "xinput.h" //FRAME_R_* pressed-region ids
 
 static bool top_proc(x_t* x, xwin_t* win) {
     if(x->win_focus == NULL)
@@ -277,8 +278,15 @@ static void prepare_win_content(x_t* x, xwin_t* win, bool backdrop_stable,
     PF->addi(&in, corners_only ? 1 : 0);
     xwm_frame_meta_t meta = {
         win->backdrop_generation, src == win->backdrop, content_only,
-        {0, 0, 0, 0}, 0
+        {0, 0, 0, 0}, 0, XWM_PRESS_NONE
     };
+    switch(win->frame_pressed) {
+        case FRAME_R_TITLE+1: meta.pressed = XWM_PRESS_TITLE; break;
+        case FRAME_R_CLOSE+1: meta.pressed = XWM_PRESS_CLOSE; break;
+        case FRAME_R_MIN+1:   meta.pressed = XWM_PRESS_MIN;   break;
+        case FRAME_R_MAX+1:   meta.pressed = XWM_PRESS_MAX;   break;
+        default: break;
+    }
     if(band != NULL && content_only) {
         meta.damage = *band;
         meta.damage_valid = 1;
@@ -551,6 +559,27 @@ int draw_win(graph_t* disp_g, x_t* x, xwin_t* win, grect_t* out_dmg) {
             win->frame_dirty && !win->frame_full &&
             !win_bg_effect_active(x, win) &&
             win->backdrop_drawn_generation == win->backdrop_generation &&
+            win->xinfo->ws_damage_valid &&
+            win->shadow_valid &&
+            memcmp(&win->shadow_rect, &win->xinfo->winr, sizeof(grect_t)) == 0) {
+        grect_t ws_bounds = {0, 0, (int32_t)win->xinfo->wsr.w, (int32_t)win->xinfo->wsr.h};
+        band = win->xinfo->ws_damage;
+        if(grect_insect(&ws_bounds, &band)) {
+            band.x += win->xinfo->wsr.x - win->xinfo->winr.x;
+            band.y += win->xinfo->wsr.y - win->xinfo->winr.y;
+            band_ok = true;
+        }
+    }
+
+    /*opaque framed windows have no frost/backdrop dependency: while the
+      decoration ring is untouched (frame_dirty clear), no background effect
+      or ws blur mixes what is below into the picture, and the placement
+      matches the last composite (shadow_rect), the display outside the band
+      still holds the correct previous pixels, so the same shrink applies.
+      Without this every press/hover recomposited and flushed whole frame.*/
+    if(!band_ok && !win->xinfo->alpha && win->frame_g != NULL &&
+            !win->frame_dirty && !win->frame_full &&
+            !win_bg_effect_active(x, win) && !ws_blur_active(x, win) &&
             win->xinfo->ws_damage_valid &&
             win->shadow_valid &&
             memcmp(&win->shadow_rect, &win->xinfo->winr, sizeof(grect_t)) == 0) {

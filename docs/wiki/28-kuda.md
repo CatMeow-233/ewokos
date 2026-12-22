@@ -32,6 +32,7 @@ Every code reference below points at a real file:
 | Module loading & function query | [`projects/kuda/libs/kuda/src/module.c`](../../projects/kuda/libs/kuda/src/module.c) |
 | Launch validation & parameter packing | [`projects/kuda/libs/kuda/src/launch.c`](../../projects/kuda/libs/kuda/src/launch.c) |
 | Memory / streams / occupancy wrappers | [`mem.c`](../../projects/kuda/libs/kuda/src/mem.c), [`stream.c`](../../projects/kuda/libs/kuda/src/stream.c), [`occupancy.c`](../../projects/kuda/libs/kuda/src/occupancy.c) |
+| CUDA-compatible graphs (build, capture, instantiate, replay) | [`projects/kuda/libs/kuda/src/graph.c`](../../projects/kuda/libs/kuda/src/graph.c) — dedicated chapter [32](32-kuda-graph.md) |
 | Built-in CPU simulation backend | [`projects/kuda/libs/kuda/src/backend_sim.c`](../../projects/kuda/libs/kuda/src/backend_sim.c) |
 | Sim module descriptor format | [`projects/kuda/libs/kuda/include/kuda_sim.h`](../../projects/kuda/libs/kuda/include/kuda_sim.h) |
 | Weak BSP fallbacks | [`projects/kuda/libs/kuda/src/bsp_default.c`](../../projects/kuda/libs/kuda/src/bsp_default.c) |
@@ -40,6 +41,10 @@ Every code reference below points at a real file:
 | Host-side operator image generator | [`hardwares/qcom/8gen3/system/libs/kuda/tools/generate.c`](../../hardwares/qcom/8gen3/system/libs/kuda/tools/generate.c) + `shaders/*.comp` |
 | Board test / benchmark app | [`hardwares/qcom/8gen3/system/libs/kuda/test/vec_add.c`](../../hardwares/qcom/8gen3/system/libs/kuda/test/vec_add.c) |
 | GA10B cubin/QMD reuse | [`hardwares/nvidia/orin.nano/system/libs/ga10b/ga10b_compute.c`](../../hardwares/nvidia/orin.nano/system/libs/ga10b/ga10b_compute.c) |
+| raspi5 VideoCore VII KUDA BSP | [`hardwares/raspi5/system/libs/kuda/src/backend.c`](../../hardwares/raspi5/system/libs/kuda/src/backend.c), [`image.c`](../../hardwares/raspi5/system/libs/kuda/src/image.c) |
+| `ops.v3d` image format | [`hardwares/raspi5/system/libs/kuda/include/v3d_kuda_image.h`](../../hardwares/raspi5/system/libs/kuda/include/v3d_kuda_image.h) |
+| raspi5 board test / graph test | [`hardwares/raspi5/system/libs/kuda/test/vec_add.c`](../../hardwares/raspi5/system/libs/kuda/test/vec_add.c), [`test/graph.c`](../../hardwares/raspi5/system/libs/kuda/test/graph.c) |
+| raspi5 board flow & measured results | [`raspi5-kuda-step-by-step.md`](../benchmark/raspi5-kuda-step-by-step.md) |
 | Board test flow & measured results | [`q8b-kuda-test-flow.md`](../../hardwares/qcom/8gen3/docs/q8b-kuda-test-flow.md), [`q8b-kuda-gemv-optimization.md`](../../hardwares/qcom/8gen3/docs/q8b-kuda-gemv-optimization.md), [`q8b-rebuild-llm-report-20261201.md`](../../hardwares/qcom/8gen3/docs/q8b-rebuild-llm-report-20261201.md) |
 
 ---
@@ -59,14 +64,38 @@ the **M0 subset**:
 | Launch | `kuLaunchKernel` (both `kernelParams` and `extra` forms) |
 | Streams / events | create/destroy/synchronize/query, `kuStreamWaitEvent`, `kuEventRecord/ElapsedTime` |
 | Occupancy | `kuOccupancyMaxActiveBlocksPerMultiprocessor[WithFlags]`, `kuOccupancyMaxPotentialBlockSize[WithFlags]` |
+| Graphs | `kuGraphCreate/Destroy/AddKernelNode/AddEmptyNode/AddDependencies/GetNodes/KernelNodeSetParams/Instantiate/ExecDestroy/Launch`, `kuStreamBeginCapture/EndCapture/IsCapturing/GetCaptureInfo` — see [32 KUDA Graphs](32-kuda-graph.md) |
 | Errors | `kuGetErrorString`, `kuGetErrorName` |
 
 Plain-name aliases (`#define kuMemAlloc kuMemAlloc_v2`, ...) match NVIDIA's
 header, so existing driver-API sources need only the prefix rename.
 
 **Deliberately not implemented** (documented in the header): PTX JIT
-(compile offline with `nvcc -cubin`), arrays/textures, graphics interop,
-unified/managed memory, IPC handles, CUDA graphs.
+(compile offline with the in-house `kudacc` or `nvcc -cubin`),
+arrays/textures, graphics interop,
+unified/managed memory, IPC handles.
+CUDA graphs **are implemented** — the full `cuGraph*` driver-API surface
+plus stream capture, with honest `NOT_SUPPORTED` degradation on backends
+without a graph path; see the dedicated chapter
+[32 KUDA Graphs](32-kuda-graph.md).
+
+The PTX-JIT exclusion is a **scope decision, not a gap**: KUDA's workload
+is a closed inference operator set, so one offline `kudacc`/`nvcc` compile
+covers every target family in the `kfatbin`, and PTX — NVIDIA's virtual
+ISA — means nothing to the Adreno, V3D and RVV backends. A runtime PTX
+path would only duplicate the offline compiler on-device, adding load-time
+latency and a resident compiler for zero gain. This is not an OS-wide
+stance against JIT: dynamic workloads elsewhere in EwokOS (shaders,
+JavaScript) do compile on-device.
+
+The in-house replacement, kudacc, is well past the starting line (see 28.8
+and [31 kudacc](31-kudacc.md)): on GA10B (Orin Nano) its compiled operator
+set is board-verified bit-exact against an nvcc reference and drives coherent
+LLM decoding at ~19 tok/s; on raspi5 (VideoCore VII) the compiled V3D operator
+image passes the on-board correctness suite and drives quantized LLM decoding
+(28.6); on Adreno 690 on-device numerical equivalence is board-signed-off
+(the 68-kernel q8b image's greedy ids are bit-exact against the generate.c
+baseline, with pp/tg matching and beating it).
 
 **Documented deviations from NVIDIA**: the current context is
 *process-wide*, not per-thread; the library is not thread-safe; destroying a
@@ -84,7 +113,9 @@ that to the caller).
         ▼
  libkudabsp.a  (hardwares/<vendor>/<hw>/system/libs/kuda — per machine)
    binary image parsing, device model, hardware submission, operator set
-   today: hardwares/qcom/8gen3 (Adreno 690)
+   today: qcom/8gen3 (Adreno 690), nvidia/orin.nano (GA10B),
+          spacemit/k3 (A100 RVV), raspi5 (VideoCore VII V3D 7.1),
+          zhihe/a210 (TORQ RVV)
 ```
 
 The core talks to a backend only through `struct kuda_backend` — a vtable
@@ -257,17 +288,108 @@ implementation, not hardware peak claims — the quantized GEMV kernels run
 at 42–45 GB/s against the 46.69 GB/s streaming reference, and the remaining
 per-step gap is itemized there.
 
-## 28.6 GA10B: shared cubin/QMD machinery
+## 28.6 GA10B: shared cubin/QMD machinery and the Orin KUDA BSP
 
-On Orin Nano the KUDA story is currently the **M1 compute path** rather
-than a KUDA BSP: `ga10b_compute.c` parses real nvcc sm_87 cubins and builds
-QMD v3.0 launches with the host-tested cubin parser and QMD builder from
+`ga10b_compute.c` parses real nvcc sm_87 cubins and builds QMD v3.0
+launches with the host-tested cubin parser and QMD builder from
 `projects/kuda` (its header comment names `libs/kuda/src/cubin.c`,
 `qmd.c`), sharing the cbank0 parameter-window convention (`param_base`
 0x160) that the KUDA core also uses. `vectorAdd` is board-verified
-([27.5](27-gpu.md)). A GA10B `libkudabsp.a` would plug into the same vtable
-without touching the core; until then, KUDA apps on Orin run on the CPU
-simulator, and on any machine without a BSP at all.
+([27.5](27-gpu.md)).
+
+On Orin Nano this machinery is now wrapped by a real **KUDA BSP**
+([`hardwares/nvidia/orin.nano/system/libs/kuda/src/backend.c`](../../hardwares/nvidia/orin.nano/system/libs/kuda/src/backend.c)):
+it fills the same backend vtable as the Adreno BSP over the `ga10b`
+driver, including the graph callbacks — instantiation pre-builds QMD
+templates per node and a graph exec replays the whole batch with one
+doorbell ([32.6](32-kuda-graph.md)). On machines without any BSP, KUDA
+apps still run on the built-in CPU simulator.
+
+### The SpacemiT K3 RVK path: compiled CUDA on the A100 cores
+
+The K3 BSP
+([`k3_kuda_backend.c`](../../hardwares/spacemit/k3/system/libs/kuda/src/k3_kuda_backend.c))
+adds a third hardware family: it loads **kudacc-compiled `.rvk` /
+`.kfatbin` modules** — RV64+RVV PIC (Position-Independent Code) images,
+`rvk_image` ABI v5 — and executes them on the 8× A100 AI cores
+(RVV 1.0 VLEN=1024 + SpacemiT IME2 matrix extension). The kernel
+discovers the A100 TCM (Tightly-Coupled Memory) window from the board FDT
+and allows userspace mapping; the BSP adds an IME2 weight tile cache.
+ABI v5 `hw_caps` lets a newer image probe IME2 at load time and fall back
+to plain RVV on older BSPs. `k3_rvk_check` verifies the operator set on
+board (per-operator error checks + 8× A100 microbenchmarks,
+`K3_RVK_CHECK_ALL_PASSED`), and `projects/llm` runs GGUF inference on the
+same compiled modules. Build/QEMU/board flow: the
+[K3 Quickstart](../../hardwares/spacemit/k3/docs/QUICKSTART.md); the
+compiler side is [31.2](31-kudacc.md)'s RISC-V branch.
+
+### The raspi5 V3D path: kudacc-compiled QPU kernels on VideoCore VII
+
+The raspi5 BSP
+([`backend.c`](../../hardwares/raspi5/system/libs/kuda/src/backend.c))
+adds the VideoCore VII **V3D 7.1** compute block as a fourth hardware family,
+riding the same `g2dd` / `g2dclient` CL transport as the Adreno BSP and the
+OpenCL/Vulkan compute paths ([27.4](27-gpu.md)).
+
+**Probe & device model.** `v3d_probe` requires `g2d_get_version() == 71`
+(`V3D_ENABLE=0` forces the CPU simulator). The device model reports the CSD
+shape honestly: 256 threads/block, warp size 16 (QPU lanes), **zero shared
+memory** (the CL route declines it), 4 SSBO binding points, 8 GB total.
+
+**Operator images: `ops.v3d`.** The BSP consumes a `KVD7`-magic image
+([`v3d_kuda_image.h`](../../hardwares/raspi5/system/libs/kuda/include/v3d_kuda_image.h)):
+a header, one record per kernel (name, `local_size`, parameter window at
+`param_base` 0x160, pointer ordinals, scalar→uniform-dword mapping,
+`rows_per_group`, `grid_stride`, spill size) and the compute-only QPU program
+blobs. The image is compiled **by kudacc itself** (`kudacc --target raspi5`,
+[31.2](31-kudacc.md)): the same `ops/*.cu` source, through the shared
+`pglcompiler` frontend and the machine's `v3dcompiler` (NIR → V3D 7.1 QPU).
+Kernels outside the V3D CL subset (shared memory, warp shuffle, >4 pointers,
+>256 threads) are omitted at compile time with an explicit notice — the
+shipping image carries 39 kernels (the 37-kernel base plus the two q6k
+pad-layout word-load twins `q6k_gemvw`/`q6k_roww`).
+
+**Launch: synchronous, with grid collapse.** Unlike Adreno's deferred ring,
+the V3D CSD engine is a synchronous submit/wait engine — every
+`g2d_cl_dispatch` runs to completion, and this machine's `bsp_cl` carries no
+`BSP_CL_DEFERRED`, so the backend never uses the batch/defer services.
+Two launch-shape levers are built into the record:
+
+- `rows_per_group` — the launcher sizes the grid to one pass over the rows,
+  whatever grid the caller picked;
+- `grid_stride` (the `// v3d_grid_stride` source pragma) — the CSD charges a
+  fixed ~0.9 µs setup per workgroup, so a grid-stride kernel's dispatch is
+  collapsed to `V3D_GS_MAX_WG = 24` persistent workgroups (2 per QPU × 12
+  QPUs). The vec_add sweep measured ~8.9 GB/s collapsed vs ~2.5 GB/s for the
+  un-collapsed thousands-of-groups launch.
+
+`gridDim`/`blockDim` ride **ordinary uniforms** (`u_gdim*`/`u_bdim*`): the
+CSD QUNIFORM interpreter has no num-workgroups slot, so the record carries
+their reflected dword offsets and the launcher packs the reshaped grid /
+baked block shape per launch. Programs upload lazily on first launch into a
+client-side LRU (12 residents) because the daemon's program cache is a small
+shared resource (16 slots, raster clients included). Memory comes from the
+same 64 MB physically-contiguous shm pools as the Adreno BSP (zero copy;
+`KUDA_V3D_POOL=1` routes every allocation through the pool). The graph
+callbacks are filled: replay rides the same `v3d_launch` dispatch
+([32](32-kuda-graph.md)).
+
+**Board-verified.** `/bin/kuda_vec_add` checks the subset operator set
+against independent CPU references — including 15 differential cases for the
+q6k pad word-load twins (ends `RASPI5 V3D KUDA vec_add PASS`),
+`/bin/kuda_graph` prints `RASPI5_V3D_GRAPH_OK`, and `projects/llm` runs GGUF
+inference on the same image: `llm --selftest` is **0 FAIL / 504 PASS** across
+14 model families. The engine repacks Q6_K weights to a 212-byte 4-aligned
+block layout at upload (`LLM_Q6PAD=0` falls back), so the q6k word-load
+kernels stream at **1.06 GB/s vs the byte-wise 0.43** — a small synthetic
+model decoded at ~15.5 tok/s after the repack, then **~18.6 tok/s** with the
+multi-core CSD issuance window (`csdsgid`, default-on), and now
+**~23.4 tok/s** (prefill ~39.1) after the kudacc word-index fix + attention
+online softmax. Streaming `vec_add` measures ~11.1 GB/s with multi-core
+issuance. Build/SD/boot flow and the full measurement log (the q4k
+word-load + affine-factoring A/B, the q6k 212-byte pad repack, `csdsgid`,
+and the compiler fix + online softmax): the
+[raspi5 KUDA step-by-step guide](../benchmark/raspi5-kuda-step-by-step.md).
 
 ## 28.7 Trying it
 
@@ -300,8 +422,123 @@ the same discipline as `vktest`/`cltest`. Without `ADRENO_ENABLE` (or on a
 machine without the BSP), `kuInit` transparently lands on the simulator and
 the same source still runs.
 
+Build and run (raspi5):
+
+```sh
+# core + BSP + ops.v3d (the IMAGE rule builds host kudacc, then compiles
+# projects/kuda/scripts/ops_all.cu with --target raspi5)
+make -C hardwares/raspi5/system/libs/kuda ARCH=aarch64 HW=raspi5
+make -C hardwares/raspi5/system/libs/kuda ARCH=aarch64 HW=raspi5 test
+# on the board (g2dd running, V3D 7.1):
+kuda_vec_add /lib/kuda/ops.v3d            # correctness + perf harness
+kuda_graph                                # prints RASPI5_V3D_GRAPH_OK
+llm --selftest /lib/kuda/ops.v3d          # 14-family GPU-vs-double gate
+```
+
+The first framework-level consumer of this layer is the PyTorch-compatible
+inference subset (`projects/PyTorch`): ordinary `torch` Python code dispatches
+through the same operator family on the CPython 3.12 port — see
+[29 PyTorch on KUDA](29-pytorch.md).
+
+## 28.8 kudacc: an in-house nvcc-compatible device compiler
+
+Everything above consumes *prebuilt* operator images: `generate.c` compiles
+hand-written `shaders/*.comp` for the Adreno BSP, and the GA10B path parses
+nvcc- or kudacc-produced cubins. [`projects/kudacc`](../../projects/kudacc/README.md)
+removes both external dependencies: it compiles the **same single-source
+`.cu` kernels** the CPU simulator builds as C twins
+(`projects/kuda/libs/kuda/ops/*.cu`) straight to per-platform GPU binaries
+with **no NVIDIA toolchain and no hand-written `kernel_spec[]` tables**.
+**Status: GA10B board-verified, raspi5 board-verified, Adreno 690
+board-signed-off, RV64+RVV QEMU- and K3-board-verified** — the compiled
+operator set is bit-exact against an nvcc reference on Orin Nano (opseq) and
+decodes Llama at ~19 tok/s; on raspi5 the V3D image passes the on-board
+correctness suite and drives quantized LLM decoding (28.6); on Adreno 690
+on-device numerical equivalence is board-signed-off (68-kernel image greedy
+ids bit-exact, pp/tg matching and beating the baseline; real-model speed
+pending); the RV path (`kudacc-rv`) passes
+QEMU verification at VLEN=1024/256 plus `k3_rvk_check` on the K3 A100
+cores, with GGUF LLM inference on the compiled images; see
+[31 kudacc](31-kudacc.md) for the current verification status.
+
+```
+.cu ── host cc -E -nostdinc (include/ stub headers)
+    ── kfe        CUDA C parser (fork of opencl clc) → AST
+    ── codegen    GLSL ES 3.10 compute per kernel + kmeta sidecar
+    ── kudacc-nv  pglcompiler FE + nvcompiler     → sm_87 SASS → cubin
+    ── kudacc-qc  pglcompiler FE + adrenocompiler → ir3/a6xx  → Adreno image
+    ── kudacc-v3d pglcompiler FE + v3dcompiler    → V3D 7.1 QPU → v3d image
+    ── kudacc-rv  RV64/RVV C99 codegen + cross cc + ld.lld → .rvk PIC image
+    ── kfatbin pack {sm_87 entry, adreno entry, v3d entry, rvk entry}
+libkuda: kfatbin probe/select by backend arch → existing module_load_image
+```
+
+**One frontend, four backends, one container.** The driver
+([`src/driver.c`](../../projects/kudacc/src/driver.c)) mirrors nvcc's phase
+design: preprocess with freestanding stub headers, parse CUDA with `kfe`,
+emit GLSL ES 3.10 plus a binary metadata sidecar
+([`src/kmeta.h`](../../projects/kudacc/src/kmeta.h)), then spawn one backend
+executable per target. The backends are **separate executables** because
+`nvcompiler`, `adrenocompiler` and `v3dcompiler` each define the `pglc_*`
+contract symbols and cannot link into one binary. They never re-parse CUDA:
+they compile the
+embedded GLSL through the shared `pglcompiler` frontend, reflect scalar
+uniforms (`p<ordinal>`) to dword offsets, remap SSBO bindings, and pack the
+artifact. The RV backend (`kudacc-rv`) skips the GLSL stage and emits
+freestanding RV64/RVV C99 instead ([31.2](31-kudacc.md)). The default
+output is a `.kfatbin` holding the per-target entries; `libkuda`
+selects the one matching the active backend arch at load time, so a single
+image runs on Orin Nano, 8gen3, raspi5 *and* the SpacemiT K3.
+
+**gridDim / blockDim without a format bump.** Codegen emits `gridDim` as
+`u_gdimx/y/z` uniforms and `blockDim` as `u_bdimx/y/z` runtime uniforms. The
+nv and qc backends rewrite the `u_gdim` loads to `load_num_workgroups`, which
+each backend reads from the dispatch grid the launcher already fills — nv
+from the QMD grid fields (`c[0][0x0c]`), qc from the ir3
+`IR3_DP_CS(num_work_groups_x)` driver param the `g2dd` daemon fills per
+dispatch (`adreno_3d.c`). The v3d backend keeps them as ordinary uniforms
+(the CSD has no num-workgroups QUNIFORM) and the launcher packs the values
+per launch. This reuses the *existing* grid
+fields on both GPU targets: no Adreno record-format change, no launch-path change,
+and `generate.c` v1 images keep loading unchanged.
+
+**Build, test, use** (host clang/gcc only; not part of the EwokOS image):
+
+```sh
+make -C projects/kudacc            # bin/kudacc + kudacc-nv + kudacc-qc + kudacc-v3d + kudacc-rv
+make -C projects/kudacc test       # host suites: kfe / scope / codegen / pack
+make -C projects/kudacc check-ops  # compile ops_all.cu for the GPU targets + validate
+# regenerate the shipping multi-arch image:
+projects/kuda/scripts/build_kfatbin.sh   # → projects/kuda/cubin/ops.kfatbin
+```
+
+`check-ops` runs the whole pipeline on the real ops TU (33 kernels, 0 TU
+failures) and validates each artifact against its loader contract:
+`verify_multi` parses the cubin with the **real** `projects/kuda`
+`cubin_parse`; `verify_q8b` checks the Adreno image against the exact structural
+contract of `image.c q8b_module_parse`; `verify_v3d` mirrors the raspi5
+loader's validation and cross-checks the V3D subset policy against the
+sidecar. On-device numerical equivalence on Adreno is
+board-signed-off (2026-12-17: the 68-kernel image's greedy ids are bit-exact
+against the baseline, see Ch. 31); the v3d image is board-verified on raspi5 (28.6).
+
+The CLI is nvcc-shaped from day one (`-o/-I/-D/-U/-E/-std/-arch=sm_87/
+-gencode/-cubin/-fatbin`, plus the
+`--target qcom8gen3|orin.nano|raspi5|riscv64|spacemit.k3|all`
+extension); semantics-changing flags (`-use_fast_math`, `--fmad=false`, …)
+and host-phase flags (`-c`, `-rdc=true`, `-ptx`, …) are declined with
+diagnostics. **M1** is device compilation of the entire in-tree `extern "C"`
+C-style subset (no templates/WMMA/double); **M2** adds host compilation and
+`<<<grid,block,smem,stream>>>` lowering to `kuLaunchKernel`; **M3** grows
+templates, fp16, `-ptx`, WMMA and more archs through the same GLSL stage.
+See the [kudacc README](../../projects/kudacc/README.md) for the full CLI
+matrix and milestone detail, and the dedicated chapter
+[31 kudacc](31-kudacc.md) for a stage-by-stage walk of the unified-compilation
+architecture (with diagrams) and its current development/verification status.
+
 ---
 
 Back to [27 GPU Support Across the Mainstream Platforms](27-gpu.md) for the
-graphics side of the same stack; unfamiliar abbreviations are in the
-[glossary](99-glossary.md).
+graphics side of the same stack; the CUDA-compatible graph feature has its
+own chapter, [32 KUDA Graphs](32-kuda-graph.md); unfamiliar abbreviations
+are in the [glossary](99-glossary.md).

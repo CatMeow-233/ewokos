@@ -221,6 +221,53 @@ enum {
 	 * unknown, the caller lacks CAP_DMA, or a block mapping covers the run.
 	 * Runs left unfreed at process exit are reclaimed by proc_funeral. */
 	SYS_FREE_PHY_CONTIG,
+
+	/* Cache maintenance on a user range. EL0 cannot run DC CVAC/CIVAC/IVAC
+	 * on EwokOS, so this is the only way to publish CPU-written bytes or drop
+	 * stale lines for memory the kernel does NOT guarantee coherent (ordinary
+	 * heap, MMIO-adjacent buffers). DMA allocations are coherent by contract
+	 * and must not be maintained here. arg0 = user vaddr, arg1 = size,
+	 * arg2 = 0 clean / 1 invalidate / 2 clean+invalidate. Returns 0 or -1. */
+	SYS_CACHE_OP,
+
+	/* Like SYS_DMA_ALLOC, but the returned buffer is mapped Write-Back so
+	 * the CPU can read device-written data at cached speed.  DMA memory is
+	 * coherent by contract: the kernel maps it Inner-Shareable Normal (see
+	 * set_pte_flags), so a coherent master's accesses snoop the CPU caches
+	 * and neither side needs cache maintenance.  Drivers must NOT invalidate
+	 * or clean DMA ranges - it is redundant work on the hot path. */
+	SYS_DMA_ALLOC_CACHED,
+
+	/* Bind the calling task/thread to a specific logical core or HMP
+	 * domain (SpacemiT K3 X100 <-> A100 switching):
+	 *   arg0 >= 0 : explicit logical core ID in [0, cores).
+	 *   arg0 == -1: least-loaded AI core (bit set in core_ai_mask).
+	 *   arg0 == -2: least-loaded regular (non-AI) core.
+	 * Cross-domain migration discards stale RVV register state so the
+	 * target core never restores mismatched VLEN registers.
+	 * Returns the bound logical core ID, or -1 on error. */
+	SYS_BIND_CORE,
+
+	/* Map a caller-chosen physical range Write-Combining instead of
+	 * uncached: arg0 = VA, arg1 = physical base, arg2 = byte size. Same
+	 * contract as SYS_MEM_MAP_NOCACHE (returns the VA, 0 only on failure;
+	 * CAP_FRAME/CAP_W or CAP_ROOT), but the pages use the architecture's
+	 * framebuffer attribute - PTE_ATTR_WRCOMB on x86, which lets the CPU
+	 * merge consecutive stores into burst writes.
+	 *
+	 * A linear framebuffer is the intended caller: mapped uncached, a
+	 * 3840x2160x32 scan-out costs one uncached store per pixel, and a
+	 * full-frame repaint degrades to a slideshow. MMIO register windows must
+	 * stay on SYS_MEM_MAP_NOCACHE - write-combining there reorders and
+	 * coalesces register writes. Tear down with SYS_MEM_UNMAP as usual. */
+	SYS_MEM_MAP_WC,
+
+	/* BKL observability (SMP): arg0 = user klock_stats_t*, arg1 = sizeof
+	 * the struct, arg2 = 1 to zero the counters after the snapshot. Served
+	 * on the kernel_lock slow path (it writes user memory); the snapshot is
+	 * taken under the lock, so it is consistent without atomics. UP kernels
+	 * return an all-zero struct. Returns 0 or -1. */
+	SYS_KLOCK_STATS,
 	SYS_CALL_NUM
 };
 

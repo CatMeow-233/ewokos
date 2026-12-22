@@ -20,8 +20,11 @@ CUDA driver-API style compute layer whose `ku*` functions follow NVIDIA's
 inference stack (CLI `llm`, HTTP service `llm_server`) that sends all its
 compute through KUDA (see [`llm/README.md`](../../projects/llm/README.md)).
 The fork's additions are host-side. The only upstream file it patches is
-`llm/libs/engine/src/llm.c` (host build switches plus two fixes copied from
-upstream), listed in `README_5090.md`.
+`llm/libs/engine/src/llm.c`: it splits the host build switch `LLM_HOST` into
+"built on a POSIX host" and `LLM_HOST_UNIFIED_PTR` ("device pointers are host
+pointers", simulator only), so that `-DLLM_HOST -DLLM_REAL_CUDA` builds for a
+discrete GPU. The two upstream fixes the fork used to carry in that file are
+upstream since `f79e78c`. Details are in `README_5090.md`.
 
 Everything on this page was checked only on an x86-64 Linux host without a
 GPU (gcc 13, clang 18, Python 3.13 with numpy). The bring-up commands in section 1 ran there only
@@ -36,9 +39,14 @@ On a Linux PC with NVIDIA's official driver, the same libkuda API is
 implemented on the real CUDA driver API **at link time**: the build links
 `kuda/backends/cuda_driver_b1/` (`kuda_cuda.c` + `cuda_bridge.c`) in place of
 libkuda, plus the official `libcuda`. No EwokOS and no custom GPU driver are
-involved. The shim implements the 21 `ku*` functions that `llm`,
-`llm_server` and the experimental tier use (`kuda.h` declares 46); any other
-`ku*` call fails at link time instead of misbehaving silently.
+involved. The shim implements the 24 `ku*` functions that `llm`,
+`llm_server` and the experimental tier use (`kuda.h` declares 60; before the
+merge of upstream `f79e78c` it was 21 of 46); any other
+`ku*` call fails at link time instead of misbehaving silently. One deliberate
+difference: the official driver's `CUDA_ERROR_LAUNCH_FAILED` (719) is returned
+as `KUDA_ERROR_UNKNOWN`, because the engine's `CHECK()` treats 719 as an Orin
+false timeout and would keep running on a dead context. Whether an RTX 5090
+reports kernel faults as 719 is not verified on the card.
 
 | Step | Command (from `projects/`) | Output |
 |---|---|---|
@@ -59,8 +67,8 @@ GPU and no CUDA Toolkit. It runs six steps in order:
 
 | Step | What it checks | Script |
 |---|---|---|
-| `b1` | Route B1 shim self-check against the mock driver (46 items with `system/`, 41 without) | `kuda/backends/cuda_driver_b1/tests/run_selfcheck.sh` |
-| `selftest` | stable engine's `llm --selftest` on the CPU simulator, compared with a recorded baseline | `llm/scripts/host/selftest_sim.sh` |
+| `b1` | Route B1 shim self-check against the mock driver (53 items with `system/`, 47 without) | `kuda/backends/cuda_driver_b1/tests/run_selfcheck.sh` |
+| `selftest` | stable engine's `llm --selftest` on the CPU simulator, run twice and compared with two recorded baselines: descriptor mode (the simulator's own kernel table, `LLM_SIM_OPS=1`; 1582 checks) and fill mode (the shipped `kuda/cubin` image; 1551 checks) | `llm/scripts/host/selftest_sim.sh` |
 | `simimg` | host loader that lets the simulator load a cubin/fatbin image | `kuda/backends/sim_host/tests/run.sh` |
 | `api` | API lock: the stable headers `kuda.h`, `kuda_sim.h`, `llm.h`, `gguf.h`, `tok.h` may only gain items | `llm/scripts/host/api_lock.sh` |
 | `x` | all tests of the experimental tier | `llm/experimental/tests/run.sh` |
@@ -75,14 +83,20 @@ sh projects/llm/scripts/check_host.sh
 sh projects/llm/scripts/check_host.sh --cc clang
 ```
 
-A full run takes about 100 seconds. Logs go to `projects/llm/build/check_host/`
+After the merge of upstream `f79e78c` the `selftest` step runs the full
+upstream self-test twice, so a full run takes well over ten minutes: one
+sequential gcc run took 993 s on a shared 4-CPU host (`b1` 153 s, `selftest`
+557 s, `x` 211 s, the rest about 70 s); before the merge it took about 100
+seconds. Logs go to `projects/llm/build/check_host/`
 (change with `CHECK_HOST_OUT=<dir>`). The last line must be
 `結果：全部通過` ("all passed") and the exit code 0; exit 1 means a step
-failed, 2 a usage error. Without `system/` the `selftest` step and some `b1`
-items are reported as skipped (not as failures); the last line is then
-`結果：通過（1 項略過；1 項部分略過：b1）` with exit code 0, and a skipped
+failed, 2 a usage error. Without `system/` the `selftest` step, some `b1`
+items and three rows of the `x` step (the stable CLI now needs `system/`
+headers) are reported as skipped (not as failures); the last line is then
+`結果：通過（1 項略過；2 項部分略過：b1 x）` with exit code 0, and a skipped
 check checked nothing. On the current tree both compilers give
-`結果：全部通過`, also when run from the main repository root as shown; the `x`
+`結果：全部通過` (after the merge this was run in a copy of `projects/`; running
+from the main repository root as shown was last checked before it); the `x`
 step reports `12 項，檢查通過 6492、失敗 0` (12 rows, 6492 passing checks).
 Some sub-checks of the `formula` module (section 3) need things a host may
 lack, such as `python3` 3.8 or later with numpy, a C++ compiler, or a clang
@@ -104,8 +118,8 @@ next to the stable code, and never change it. The stable headers, the stable
 kernel image `ops.cubin`, the existing programs and the upstream files stay as
 they are; the stable builds do not compile any experimental file. The gate
 enforces this mechanically: `api` locks the headers, `selftest` compares the
-stable engine with its baseline, `b1` checks that every user calls only the
-21 `ku*` functions the shim provides. The experimental tier has its own
+stable engine with its baselines, `b1` checks that every user calls only the
+24 `ku*` functions the shim provides. The experimental tier has its own
 versioned headers, its own tool `llm_x`, its own tests, and its own kernel
 module **`ops_x`**: 8 kernels, one per `kuda/experimental/ops/x_<name>.cu`.
 The simulator runs their C twins (the same `.cu` compiled as C); on the card
@@ -229,25 +243,43 @@ The fork merges upstream `ewokos.projects` regularly. In short:
 1. Start the merge of the main repository first (upstream branch `master`),
    so that `system/` is the merged one; its only conflict is the `projects`
    submodule pointer, which stays open for now. Then merge upstream `main`
-   inside `projects/` and run the gate on the merged tree.
-2. Expect red steps where upstream changed something on purpose and fix them
-   by hand: new stable kernel files must be classified in
-   `kuda/scripts/kernels.manifest` **and** in the fallback list inside
-   `kuda/scripts/build_cubins_sm120.sh` (`b1` item [7] compares both);
-   new stable API items are recorded with `api_lock.sh --update`; a changed
-   selftest result is compared against a pristine upstream tree with
+   inside `projects/`. The only file that can conflict there is
+   `llm/libs/engine/src/llm.c`: take upstream's version and put the
+   `LLM_HOST_UNIFIED_PTR` split back.
+2. Run the gate on the merged tree and find the cause of each red step before
+   changing anything: what upstream changed, and which fork file has to follow.
+   Fix fork files only, never upstream ones, and never make a step green by
+   rewriting a baseline or a lock.
+3. Then regenerate the generated files with their tools: classify new stable
+   kernel files in `kuda/scripts/kernels.manifest` **and** in the fallback
+   list inside `kuda/scripts/build_cubins_sm120.sh` (`b1` item [7] compares
+   both); record new stable API items with `api_lock.sh --update`; compare a
+   changed self-test result against a pristine upstream tree with
    `selftest_sim.sh --tree <dir>` and, once the cause is shown to be upstream,
-   recorded with `selftest_sim.sh --update` (or `--update --accept-abort`
-   for a reviewed early abort).
-3. Run the gate again with gcc and clang. A last line
-   `結果：通過（1 項用了已接受的例外：selftest）` ("passed; 1 step used an
-   accepted exception") means it passes only thanks to a reviewed exception
-   recorded in the baseline.
-4. Commit in `projects/`, then finish the main repository's merge by pointing
-   the `projects` submodule at that commit (`git add projects`, `git commit`).
+   record it in the two baselines (`selftest_sim.sh --update`, and with
+   `--image-fill --baseline llm/scripts/host/selftest_sim.fill.baseline`).
+4. Run the gate again with gcc and clang until both end with `結果：全部通過`,
+   update the numbers in the documents, commit in `projects/`, then finish the
+   main repository's merge by pointing the `projects` submodule at that commit
+   (`git add projects`, `git commit`).
 
-The full procedure is in
-[`llm/scripts/README.md`](../../projects/llm/scripts/README.md).
+The merge of upstream `f79e78c` (126 upstream commits under `kuda/` and
+`llm/`) is the worked example in section 6 of
+[`llm/scripts/README.md`](../../projects/llm/scripts/README.md). It needed: three
+new shim functions (`kuCtxSynchronize`, `kuFuncGetAttribute`,
+`kuOccupancyMaxActiveBlocksPerMultiprocessor`); the new source
+`llm/libs/gguf/src/iquant.c` in the host build list, and the board probe
+`ops/fence.cu` kept out of the simulator build; 28 new kernel files
+classified; an sm_87 device model in the simulator glue, because the core now
+unwraps fatbin containers itself; the self-test switched to descriptor mode,
+because the shipped `ops.cubin` contains 8 kernels the simulator cannot run
+(in fill mode those 8 are left out of the module, so the simulator does not
+check them); and 84 new lines in the API locks. Three upstream behaviours the
+gate could not see were found by reading the diff and are now checked: the
+engine treats error 719 as advisory, a fallback of `rms_add` overwrites the
+residual (so `rms_add.cu` is a required kernel for sm_120), and `ops_all.cu`
+now guards some includes with preprocessor conditionals. None of this was run
+on an RTX 5090.
 
 ## 5. Where the details are
 

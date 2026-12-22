@@ -52,7 +52,10 @@ CXXFLAGS = -march=armv8-a \
 CFLAGS += -DARCH_BOOST
 CXXFLAGS += -DARCH_BOOST
 
-EWOK_LIBC = --start-group -lewoksys -lc -lgloss --end-group
+# -lopenlibm must sit inside this group: libc's compat.o (tgamma) imports
+# pow/exp/sin from openlibm, and apps place EWOK_LIBC after the graph group,
+# whose earlier -lopenlibm scan is already closed when compat.o gets pulled.
+EWOK_LIBC = --start-group -lewoksys -lc -lgloss -lopenlibm --end-group
 EWOK_LIB_GRAPH = -lfont -lfreetype -liconbuf -lgraph -lg2dclient -lpng -ljpeg -lgif -ltga -lsvg -lz -lopenlibm -ldisplayman -ldisplay -lkeyb -lmouse  $(BSP_LFLAGS)
 EWOK_LIB_X = -lwidget++ -lx++ -lx -ltinyjson -lclipboard -lewokstl 
 
@@ -95,6 +98,21 @@ CFLAGS += -MMD -MP
 CXXFLAGS += -MMD -MP
 
 STL_HEADERS_STAMP = $(BUILD_DIR)/include/.stl_headers_timestamp
+
+# Cross-HW guard: objects in this tree are keyed by $(ARCH) only, but they
+# are compiled against the per-HW staged SDK (build_$(ARCH)/$(HW)/include).
+# When a different HW built here last, those objects (and their .d header
+# references into the other HW's include tree) must not be reused: drop them
+# and let the rules recompile -- switching machines never needs a manual
+# clean.  This runs at PARSE time, not as a recipe: a recipe-time purge races
+# under -j with explicit object rules that have no stamp prerequisite (e.g.
+# dltest's plugin_many%.o), deleting objects between compile and link.  At
+# parse time no recipe has started yet, and the stale .d files are gone
+# before the -include below can pull them in.  Same-HW builds are untouched,
+# so incremental builds stay incremental.
+ifneq ($(shell cat $(ARCH)/.hw-current 2>/dev/null),$(HW))
+$(shell mkdir -p $(ARCH) && find $(ARCH) -name '*.o' -delete 2>/dev/null; find $(ARCH) -name '*.d' -delete 2>/dev/null; echo "$(HW)" > $(ARCH)/.hw-current)
+endif
 
 $(ARCH)/%.o: %.c
 	@mkdir -p $(dir $@)

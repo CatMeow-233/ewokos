@@ -1,0 +1,38 @@
+name: host-read-tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  host-read-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      CC: clang
+      UBSAN_OPTIONS: halt_on_error=1
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Run ext3 read reentrancy test
+        run: sh system/basic/libs/ext3/tests/run_read_reentrancy.sh
+
+      - name: Run USB read regression test
+        run: sh system/basic/sys/rootfs/tests/run_usb_read.sh
+
+      - name: Run wc byte count tests
+        run: sh system/basic/bin/wc/tests/run_byte_count.sh
+
+      - name: Run md5 stream tests
+        run: sh system/basic/bin/md5/tests/run_stream.sh
+
+      - name: Run dump formatting and I/O tests
+        run: sh system/basic/bin/dump/tests/run_dump.sh

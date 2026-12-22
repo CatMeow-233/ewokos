@@ -449,7 +449,8 @@ class FileGrid: public Grid {
 	}
 
 	void setCWD(const char* r) {
-		strcpy(cwd, r);
+		if(r != cwd)
+			strcpy(cwd, r);
 		if(cwdLabel != NULL)
 			cwdLabel->setLabel(cwd);
 	}
@@ -466,7 +467,10 @@ class FileGrid: public Grid {
 			}
 		}
 		if(cwd[0] == 0)
-			setCWD("/");
+			strcpy(cwd, "/");
+		/*cwd was truncated in place: refresh the label here since
+		  readDir() skips setCWD when passed the cwd buffer itself*/
+		setCWD(cwd);
 
 		fileWidget->enter(cwd);
 		readDir(cwd);
@@ -506,6 +510,12 @@ class FileGrid: public Grid {
 		}
 		loading = false;
 		dirp = opendir(r);
+		if(dirp == NULL && strcmp(r, "/") != 0) {
+			/*missing or invalid path (not a directory, unreadable, ...):
+			  fall back to the root directory instead of an empty view*/
+			r = "/";
+			dirp = opendir(r);
+		}
 		if(dirp == NULL) {
 			/*loading cannot start: clear a busy cursor that may have been
 			  left on by a previous, still in-progress load*/

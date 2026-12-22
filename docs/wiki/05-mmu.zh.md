@@ -69,15 +69,20 @@ CPU 每次访问内存用的地址叫**虚拟地址（VA）**。MMU 是 CPU 里�
 ```
 
 翻译规则写在**页表（Page Table）**里，由操作系统维护。规则是**分页**的：
-虚拟内存被切成固定大小的**页**（EwokOS 用 4KB），页表说明"每一页映射到哪块物理内存，
+虚拟内存被切成固定大小的**页**，页表说明"每一页映射到哪块物理内存，
 权限是什么（可读/可写/可执行/是否允许 EL0 访问）"。
+
+页大小（`PAGE_SIZE`）按架构而定：ARM32/x86/RISC-V 固定 4KB；AArch64 可在
+构建时选 4/16/64KB（各板 `kernel/config.mk` 里的 `PAGE_SIZE` 变量）——
+raspi5/8gen3/orin/machine.virt 用 16KB，raspix 限 4KB。本章以 4KB 粒度为例。
 
 这就实现了隔离：进程 A 的页表里，根本没有内核内存的映射——
 A 想访问也无路可走（MMU 直接抛异常，交给第 04 章的异常机制处理）。
 
 ### AArch64 的四级页表
 
-AArch64 用 **4 级页表**（像目录套目录）翻译 48 位虚拟地址：
+AArch64 用 **4 级页表**（像目录套目录）翻译 48 位虚拟地址
+（4KB/16KB 粒度为 4 级，64KB 粒度为 3 级；下图以 4KB 为例）：
 
 ```
 虚拟地址 48 位:
@@ -103,8 +108,10 @@ AArch64 用 **4 级页表**（像目录套目录）翻译 48 位虚拟地址：
 
 ```c
 #define KERNEL_BASE  0x4000000000ull   // 256GB 处：内核虚拟地址起点
-// MMIO 紧跟在内核可用内存区之后
-#define MMIO_BASE    (KERNEL_BASE + MAX_USABLE_MEM_SIZE)
+// MMIO 紧跟在内核可用内存区 + kmalloc 窗口之后（AArch64）
+#define MMIO_BASE    (KERNEL_BASE + MAX_USABLE_MEM_SIZE + KMALLOC_MAX_SIZE)
+// 32 位平台（arm/x86/riscv）不预留 kmalloc 窗口：
+//   MMIO_BASE = KERNEL_BASE + MAX_USABLE_MEM_SIZE
 ```
 
 整体布局（AArch64）：
@@ -168,7 +175,7 @@ load_boot_pgt:
     ldr x1, =MAIR1VAL
     msr mair_el1, x1     ; 定义内存属性（普通内存可缓存 / 设备内存不缓存）
     msr ttbr0_el1, x0    ; 装入页表基地址
-    msr tcr_el1, x0      ; 配置页表格式（4KB 页、48 位地址……）
+    msr tcr_el1, x0      ; 配置页表格式（页粒度、48 位地址……）
     mrs x0, sctlr_el1
     ldr x1, =SCTLREL1VAL
     orr x0, x0, x1       ; M=1（开 MMU）+ C=1（开数据缓存）+ I=1（开指令缓存）
@@ -216,23 +223,23 @@ static void set_kernel_vm(page_dir_entry_t* vm) {
 各管各的事：
 
 1. **`kalloc`**（[kalloc.c](../../kernel/kernel/src/mm/kalloc.c)）：
-   以 4KB 物理页为单位，专门给**页表本身**分配内存（因为给普通内存分配页表时，
+   以物理页（PAGE_SIZE）为单位，专门给**页表本身**分配内存（因为给普通内存分配页表时，
    普通内存管理器可能还没就绪）；
 2. **`kmalloc`**（[kmalloc.c](../../kernel/kernel/src/mm/kmalloc.c)）：
    内核堆，分配任意大小的小对象（结构体、字符串），类似用户态的 `malloc`。
 
 ### kalloc 的两级设计：整页 + 1KB 小块
 
-如果内核只想分 1 个 128 字节的结构体，给整整 4KB 一页太浪费。
+如果内核只想分 1 个 128 字节的结构体，给整整一页（4KB 甚至 16KB）太浪费。
 所以 `kalloc` 在"整页"之外还维护了一套 **1KB 小块**机制：
 
 ```
 kalloc
  ├─ 整页路径：_free_list_page —— 一个链表，每个节点就藏在一个空闲页的开头
  │            （页反正闲着，拿它的头 8 字节当"下一个空闲页"的指针）
- └─ 小块路径：把一个 4KB 页切成 4 个 1KB 块，
+ └─ 小块路径：把一个物理页切成 1KB 块（4KB 页 4 块、16KB 页 16 块），
               用 split_page_meta_t 记录"这页被切了、哪几块空着"（free_mask）
-              需要小块就从这里拿，4 块都还回去就整页归还
+              需要小块就从这里拿，块全部还回去就整页归还
 ```
 
 **技巧在于"元数据复用空闲内存本身"**：空闲页/空闲块的链表节点
@@ -252,6 +259,24 @@ inline uint32_t page_ref_index(ewokos_addr_t paddr) {
 它记录**每个物理页当前被几份页表引用**。平时都是 1；
 `fork()` 做写时复制时会把它加到 2（父子共享）。这个数字是
 后面"谁先写谁复制"判决的唯一依据——第 07 章会用到。
+
+### reserve 区间与专用页表池
+
+有两类调用方需要*物理连续*段：shm 段和 `dma_alloc`。它们的区间
+（RAM 顶端的 shm 区间、低位 `sys_dma` 窗口）在启动填充*之前*通过
+`kalloc_reserve_range()` 注册，启动追加时逐页就地路由，整页空闲链表
+直接按 **[general | shm-reserve | dma-reserve]** 构建：通用分配先消耗 general 段，
+reserve 只作兜底（先 shm 后 dma）。这样不可移动的内核页就进不了
+压缩（第 33 章）必须能赢得窗口的那些区间。
+
+页表页还有一层额外保护：**专用池**（`kalloc_pt_pool_init()`）在启动时
+从 general 空闲链表头部切出 `max(128, pages/128)` 页，通过
+`kalloc_page_table()` / `kfree_page_table()` 供应。页表页被父级 TABLE
+描述符引用而非叶子 PTE，压缩搬不动它们（`refs == 0`）；把它们圈在固定
+区域里，就永远不会撒进压缩窗口。池页在占用位图里永久置「忙」，连续段
+扫描和压缩目的地看不到它们；每页一个归属位，释放时据此路由回池或通用
+分配器（池耗尽则回退 `kalloc_page()`）。ARM32 的页表是 1KB
+`kalloc1k` 小块，不启用池。
 
 ### kmalloc：内核堆
 
@@ -340,6 +365,23 @@ void arch_set_proc_vm(page_dir_entry_t* vm) {
 ```
 
 进程切换时只需切换 `TTBR0`（低半部页表基址），内核部分纹丝不动。
+
+### 根页表从哪来：vm_root_alloc 与 ASID
+
+根页表按进程按需分配。[proc.c](../../kernel/kernel/src/proc.c)
+的 `proc_init_space()` 用 `vm_root_alloc()` 申领：
+
+- 多数架构上 `PAGE_DIR_SIZE == PAGE_SIZE`，一页就是整个根表；
+  它来自专用页表池（`kalloc_page_table()`，§5.7），退出时归还回池。
+- ARM32 的 L1 表有 16KB，且 TTBR 要求它**按自身大小对齐**；
+  这段多页连续内存仍来自 `kalloc_contig`——它只保证页对齐，所以多申领
+  几页对齐余量，再在内部把表对齐摆放。
+
+同一调用还从一个 128 槽位图（`asid_alloc()`）里给空间分配 **ASID**；
+新 ASID 会先 `flush_tlb_asid()` 一遍，免得上一任持有者的残留还在。进程
+退出时，收尸路径释放根表连续段（`vm_root_free()`）并归还 ASID
+（`asid_free()`）。位图用尽时空间拿到 ASID 0，切换就走本核全量 TLB
+失效——正确，只是慢些——所以活跃地址空间数没有硬上限（TLB 一侧见第 23 章）。
 
 ### 进程运行期：内存如何按需增长
 

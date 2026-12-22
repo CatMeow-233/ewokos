@@ -21,13 +21,23 @@
 #include <kernel/proc.h>
 #include <mm/mmu_arch.h>
 
+/*
+ * riscv carries the user thread register (tp) in the trap frame, so a cloned
+ * thread context inherits the creator's tp. Clear it: the new thread must
+ * allocate its own emutls block rather than reuse - and on exit free - the
+ * creator's. aarch64 moves TLS through proc_switch hooks and needs no override.
+ */
+void arch_proc_thread_tls_reset(context_t* ctx) {
+    ctx->tp = 0;
+}
+
 int32_t arch_clone_pte_prot(page_dir_entry_t* to_vm, ewokos_addr_t vaddr,
                 void* page, page_dir_entry_t* from_vm) {
     /*
      * riscv's get_page_table_entry returns the base of the leaf (level0) table,
      * not the entry for vaddr, so index it with PAGE_INDEX to reach the PTE.
      */
-    page_table_entry_t* table = get_page_table_entry(from_vm, (uint32_t)vaddr);
+    page_table_entry_t* table = get_page_table_entry(from_vm, vaddr);
     page_table_entry_t* src = (table != NULL) ? &table[PAGE_INDEX(vaddr)] : NULL;
     uint32_t ap = AP_RW_RW;
 
@@ -62,7 +72,7 @@ int32_t arch_clone_pte_prot(page_dir_entry_t* to_vm, ewokos_addr_t vaddr,
  */
 int32_t arch_user_page_access(page_dir_entry_t* vm, ewokos_addr_t vaddr) {
     /* get_page_table_entry returns the leaf table base, see arch_clone_pte_prot */
-    page_table_entry_t* table = get_page_table_entry(vm, (uint32_t)vaddr);
+    page_table_entry_t* table = get_page_table_entry(vm, vaddr);
     page_table_entry_t* pte = (table != NULL) ? &table[PAGE_INDEX(vaddr)] : NULL;
     if(pte == NULL || !pte->valid)
         return -1;
@@ -72,3 +82,22 @@ int32_t arch_user_page_access(page_dir_entry_t* vm, ewokos_addr_t vaddr) {
         return 1;
     return 2;
 }
+
+
+#ifdef RV64_USER_VECTOR
+#include <arch_context.h>
+unsigned long riscv_user_vlenb;
+
+/* Called only on a board providing RVV, before the first user context. */
+unsigned long riscv_probe_user_vector(void)
+{
+    unsigned long saved, current, bytes = 0;
+    __asm__ volatile("csrrs %0, sstatus, %1" : "=r"(saved) : "r"(0x600UL));
+    __asm__ volatile("csrr %0, sstatus" : "=r"(current));
+    if (current & 0x600UL)
+        __asm__ volatile("csrr %0, 0xc22" : "=r"(bytes));
+    __asm__ volatile("csrw sstatus, %0" :: "r"(saved));
+    riscv_user_vlenb = bytes <= RV64_MAX_VLENB ? bytes : 0;
+    return riscv_user_vlenb;
+}
+#endif

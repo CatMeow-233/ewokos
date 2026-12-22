@@ -38,7 +38,7 @@ class AppList: public List {
 	static const uint32_t titleMargin = 4;
 	uint32_t dockItemNum;
 
-	string getIconFname(const char* appName) {
+	string getIconFname(const char* appName, const char* file) {
 		//try theme icon first
 		char fname[FS_FULL_NAME_MAX+1] = {0};
 		x_get_theme_fname(X_THEME_ROOT, appName, "icon.png", fname, FS_FULL_NAME_MAX);
@@ -46,8 +46,15 @@ class AppList: public List {
 		if(access(ret.c_str(), R_OK) == 0)
 			return ret;
 
-		ret = "/apps/";
-		ret = ret + appName + "/res/icon.png";
+		/*icon lives in the executable's own app dir, so grouped entries
+		  like /apps/utils/xcores/xcores resolve utils/xcores/res/icon.png*/
+		ret = file;
+		size_t pos = ret.find_last_of('/');
+		if(pos == string::npos)
+			ret = string("/apps/") + appName;
+		else
+			ret = ret.substr(0, pos);
+		ret += "/res/icon.png";
 		return ret;
 	}
 
@@ -114,8 +121,7 @@ class AppList: public List {
 
 			items[i].app = name;
 			items[i].fname = file;
-			items[i].icon = file;
-			items[i].icon = getIconFname(name);
+			items[i].icon = getIconFname(name, file);
 		}
 		setItemNum(sz);
 		
@@ -188,7 +194,7 @@ public:
 	}
 };
 
-static int32_t _scr_margin = 8;
+static int32_t _scr_margin = 0; //gap beyond the frame+shadow band; 0 = shadow flush to the screen edge
 static int32_t _scr_pos = 0; //0: bottom, 1: left, 2: right
 static int doargs(int argc, char* argv[]) {
 	int c = 0;
@@ -243,29 +249,55 @@ int main(int argc, char** argv) {
 	uint32_t itemSize = apps->getItemSize();
 	uint32_t itemNum = apps->getItemNumInView();
 
+	/*the WM wraps the workspace in a frame ring plus a right/bottom shadow
+	  band (XWM::getWinSpace: frameW on every side, shadow extra on
+	  right/bottom). The shadow fades to transparent at the band's outer
+	  edge, so a flush winr leaves a visible gap; let the docked edge
+	  overshoot the screen by the fade's dead half (shadow/2) so visible
+	  shadow reaches the edge while the frame ring stays fully on screen.
+	  _scr_margin is an extra gap on top of that (0 = shadow at the edge).*/
+	xwm_theme_t wt;
+	int frameW = 0, shadow = 0;
+	if(x_get_xwm_theme(&wt) == 0) {
+		frameW = (int)wt.frameW;
+		shadow = (int)wt.shadow;
+	}
+	int fade = shadow/2;
+	int bandR = frameW + shadow - fade;
+	int bandB = frameW + shadow - fade;
+
 	grect_t wr;
 	if(_scr_pos == 1) {
-		wr.x = _scr_margin;
+		wr.x = _scr_margin + frameW;
 		wr.y = (int32_t)(desk.h-itemSize*itemNum)/2,
 		wr.w = itemSize;
 		wr.h = itemSize*itemNum;
 	}
 	else if(_scr_pos == 2) {
-		wr.x = desk.w - itemSize - _scr_margin;
+		wr.x = desk.w - itemSize - _scr_margin - bandR;
 		wr.y = (int32_t)(desk.h-itemSize*itemNum)/2,
 		wr.w = itemSize;
 		wr.h = itemSize*itemNum;
 	}
 	else {
 		wr.x = (int32_t)(desk.w-itemSize*itemNum)/2;
-		wr.y = desk.h-itemSize-_scr_margin;
+		wr.y = desk.h-itemSize-_scr_margin-bandB;
 		wr.w = itemSize*itemNum;
 		wr.h = itemSize;
 		apps->setDefaultScrollType(Scrollable::SCROLL_TYPE_H);
 	}
+	/*the centered axis must respect the frame margins too*/
+	if(wr.x < frameW)
+		wr.x = frameW;
+	if(wr.y < frameW)
+		wr.y = frameW;
+	if(wr.x + wr.w + bandR > desk.w)
+		wr.x = desk.w - wr.w - bandR;
+	if(wr.y + wr.h + bandB > desk.h)
+		wr.y = desk.h - wr.h - bandB;
 
 	win.open(&x, -1, wr, "xlauncher",
-				XWIN_STYLE_NO_TITLE | XWIN_STYLE_LAUNCHER | XWIN_STYLE_NO_BG_EFFECT);
+				XWIN_STYLE_NO_TITLE | XWIN_STYLE_LAUNCHER | XWIN_STYLE_NO_RESIZE | XWIN_STYLE_NO_BG_EFFECT);
 				//XWIN_STYLE_NO_TITLE | XWIN_STYLE_LAUNCHER | XWIN_STYLE_SYSBOTTOM  | XWIN_STYLE_NO_BG_EFFECT);
 	widgetXRun(&x, &win);
 	return 0;

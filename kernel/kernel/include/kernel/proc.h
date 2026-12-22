@@ -5,13 +5,16 @@
 #include <kernel/signal.h>
 #include <kernel/interrupt.h>
 #include <kernel/kevqueue.h>
+#include <kernel/rcu.h>
 //#include <kernel/core.h>
 #include <mm/mmu.h>
 #include <mm/trunkmem.h>
 #include <procinfo.h>
+#include <sysinfo.h>
 #include <cap.h>
 #include <stdbool.h>
 #include <queue.h>
+
 
 #define SHM_MAX 128
 #define BLOCK_EVT_MAX 16
@@ -25,13 +28,14 @@ typedef struct {
 #define STACK_PAGES 32
 
 typedef struct {
-	ewokos_addr_t base;
-	ewokos_addr_t* stacks;
-} thread_stack_t;
-
-typedef struct {
-	uint32_t           pde_index;
+	/* TLB tag of this space, assigned at creation (0 = none: the switch
+	 * takes the full-flush path). Threads share their owner's space and
+	 * hence its ASID. */
+	uint32_t           asid;
 	page_dir_entry_t*  vm;
+	/* kalloc_contig run backing vm (vm may be aligned inside the run). */
+	ewokos_addr_t      vm_run;
+	uint32_t           vm_run_pages;
 
 	ewokos_addr_t      malloc_base;
 	ewokos_addr_t      rw_heap_base;
@@ -60,8 +64,20 @@ typedef struct {
 	signal_t           signal;
 	proc_interrupt_t   interrupt;
 
-	thread_stack_t     *thread_stacks;
+	/*
+	 * fork() from a thread: the child PROC resumes on a private copy of the
+	 * calling thread's stack at the SAME VA (kmalloc_vm_clone), tracked here
+	 * so exec can release it once the new image starts on the main stack.
+	 * 0 for a normal proc. Thread stacks themselves need no per-space
+	 * bookkeeping: each is an independent kmalloc_vm block.
+	 */
+	ewokos_addr_t     fork_stack_base;
 	ewokos_addr_t     user_stack[STACK_PAGES];
+
+	/* Deferred-free link: the space outlives its task-table slot by one
+	 * RCU grace period so a lockless reader holding an old proc pointer
+	 * never dereferences recycled memory (see kernel/rcu.h). */
+	rcu_head_t        rcu;
 } proc_space_t;
 
 typedef struct st_proc {
@@ -149,6 +165,10 @@ typedef struct st_proc {
 	uint64_t          sid;
 
 	context_t         ctx;
+
+	/* Deferred-free link, see proc_space_t.rcu. Embedded so burying a task
+	 * never depends on a heap allocation that could fail. */
+	rcu_head_t        rcu;
 } proc_t;
 
 extern proc_t* get_current_core_proc(uint32_t core);
@@ -164,12 +184,12 @@ extern int32_t proc_load_elf(proc_t *proc, const char* cmd, int32_t shm_id, uint
 extern int32_t proc_start(proc_t* proc, uint32_t entry);
 
 /*
- * TLB tag of an address space: pde_index+1 so it is never 0 (0 is the
- * kernel-vm/"no ASID" value). Threads share their owner's space and hence
- * its ASID. Only aarch64 acts on it today; other archs ignore the value.
+ * TLB tag of an address space: the ASID assigned at space creation (0 = none,
+ * the kernel-vm value). Threads share their owner's space and hence its ASID.
+ * Only aarch64 acts on it today; other archs ignore the value.
  */
 static inline uint32_t proc_space_asid(const proc_space_t* space) {
-	return space->pde_index + 1;
+	return space->asid;
 }
 
 /* make space->vm the live translation table on this core */
@@ -179,6 +199,7 @@ extern proc_t* proc_get_core_ready(uint32_t core_id);
 extern void    proc_switch_multi_core(context_t* ctx, proc_t* to, uint32_t core);
 extern void    proc_switch(context_t* ctx, proc_t* to, bool quick);
 extern void    set_current_proc(proc_t* proc);
+extern void    proc_bind_core(context_t* ctx, int32_t target);
 
 extern void    proc_map_page(page_dir_entry_t *vm, ewokos_addr_t vaddr, ewokos_addr_t paddr, uint32_t permissions);
 extern void    proc_unmap_page(page_dir_entry_t *vm, ewokos_addr_t vaddr);
@@ -200,6 +221,16 @@ extern void    proc_unmap_page(page_dir_entry_t *vm, ewokos_addr_t vaddr);
  */
 extern ewokos_addr_t arch_proc_tls_base_read(void);
 extern void          arch_proc_tls_base_write(ewokos_addr_t v);
+/* Clear the user TLS base carried in a freshly cloned thread context. A new
+ * thread must start with its own thread_locals, not the creator's: on archs
+ * that save the thread register in the trap frame (riscv tp) the kfork context
+ * copy would otherwise hand the child the parent's emutls block, which the
+ * child then frees on exit. Archs that move TLS via proc_switch hooks instead
+ * (aarch64) leave tls_base zeroed at alloc and need nothing here. */
+extern void          arch_proc_thread_tls_reset(context_t* ctx);
+extern bool          arch_proc_heap_shrink_enabled(void);
+extern bool          arch_proc_heap_release_enabled(void);
+extern void          arch_proc_idle_init(proc_t* proc);
 extern void          arch_mark_pte_noexec(page_dir_entry_t* vm, ewokos_addr_t vaddr);
 extern void          arch_mark_stack_pte_noexec(page_dir_entry_t* vm, ewokos_addr_t vaddr);
 extern int32_t       arch_clone_pte_prot(page_dir_entry_t* to_vm, ewokos_addr_t vaddr,
@@ -281,7 +312,6 @@ extern proc_t* kfork(context_t* ctx, int32_t type);
 extern proc_t* kfork_core_halt(uint32_t core);
 extern ewokos_addr_t thread_stack_alloc(proc_t* proc);
 extern void    thread_stack_free(proc_t* proc, ewokos_addr_t base);
-extern bool    proc_thread_stack_available(proc_t* proc);
 extern bool    proc_inject_stack_ready(proc_t* proc, ewokos_addr_t* stack);
 
 extern int32_t get_procs_num(void);

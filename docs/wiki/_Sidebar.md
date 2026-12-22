@@ -16,6 +16,7 @@ Part 2: The Kernel / 第 2 部分：内核
 * 08. [System Calls](08-syscall) · [系统调用](08-syscall.zh)
 * 09. [IPC](09-ipc) · [IPC 进程间通信](09-ipc.zh)
 * 21. [Capability](21-capability) · [Capability 权限机制](21-capability.zh)
+* 33. [RCU-lite & the Big Kernel Lock](33-rcu) · [RCU-lite 与大内核锁](33-rcu.zh)
 
 Part 3: Userland / 第 3 部分：用户态
 * 10. [Filesystem & Storage](10-filesystem) · [文件系统与存储](10-filesystem.zh)
@@ -39,7 +40,13 @@ Part 5: The ewokos Series (Libraries) / 第 5 部分：ewokos 系列（库生态
 Part 6: GPU & Compute / 第 6 部分：GPU 与计算
 * 27. [GPU Support Across Platforms](27-gpu) · [主流平台的 GPU 支持](27-gpu.zh)
 * 28. [KUDA: CUDA-Compatible Compute](28-kuda) · [KUDA：CUDA 兼容计算层](28-kuda.zh)
+* 29. [PyTorch on KUDA](29-pytorch) · [KUDA 上的 PyTorch](29-pytorch.zh)
+* 30. [vLLM on KUDA](30-vllm) · [KUDA 上的 vLLM](30-vllm.zh)
+* 31. [kudacc: In-House CUDA Compiler](31-kudacc) · [kudacc：全自研 CUDA 编译器](31-kudacc.zh)
+* 32. [KUDA Graphs: Launch Orchestration](32-kuda-graph) · [KUDA Graph：CUDA 兼容的发射编排](32-kuda-graph.zh)
+* [Live cover (screenshots + platform map)](https://misazhu.github.io/ewokos/webpages/) · [在线封面（截图 + 平台全景）](https://misazhu.github.io/ewokos/webpages/)
 
 Appendix / 附录
 * 99. [Glossary](99-glossary) · [术语表·专业名词速查](99-glossary.zh)
 * [KUDA on a Linux Host](kuda-host-experimental) · [Linux 主机上的 KUDA](kuda-host-experimental.zh)
+* [Q8B Step by Step](https://github.com/MisaZhu/ewokos/blob/master/docs/benchmark/q8b-kuda-step-by-step.md) · [Q8B 手把手：构建、SD 卡与启动测试](https://github.com/MisaZhu/ewokos/blob/master/docs/benchmark/q8b-kuda-step-by-step.zh.md)

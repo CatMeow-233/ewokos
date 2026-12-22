@@ -47,7 +47,7 @@
 |---|---|---|---|
 | **MMU** | Memory Management Unit | 内存管理单元，CPU 内把虚拟地址翻译成物理地址的硬件。 | 05 章 |
 | **VA / PA** | Virtual / Physical Address | 虚拟地址 / 物理地址。 | 05 章 |
-| **Page / 页** | — | 内存管理的最小单位，EwokOS 为 4KB。 | 05 章 |
+| **Page / 页** | — | 内存管理的最小单位；ARM32/x86/RISC-V 固定 4KB，AArch64 可选 4/16/64KB（raspi5/8gen3/orin/machine.virt 用 16KB，raspix 限 4KB）。 | 05 章 |
 | **Page Table / 页表** | — | 记录"虚拟页 → 物理页 + 权限"的翻译表，由内核维护。 | 05 章 |
 | **PTE** | Page Table Entry | 页表项，一条"虚拟页→物理页"的映射记录，含权限与属性位。 | 05 章 |
 | **TLB** | Translation Lookaside Buffer | 页表翻译缓存，硬件缓存最近的地址翻译以加速。 | 05 章 |
@@ -56,7 +56,7 @@
 | **MAIR** | Memory Attribute Indirection Register | 内存属性间接寄存器，定义"可缓存内存/设备内存"等属性。 | 05 章 |
 | **CoW** | Copy-On-Write | 写时复制。fork 时父子共享物理页，谁先写谁才复制，靠页引用计数实现。 | 05/07 章 |
 | **页引用计数** | — | `_pages_ref` 数组，记录每个物理页被几个页表引用，是 CoW 的依据。 | 05 章 |
-| **kalloc** | — | 内核物理页分配器，以 4KB 页为单位，兼管 1KB 小块。 | 05 章 |
+| **kalloc** | — | 内核物理页分配器，以物理页（PAGE_SIZE）为单位，兼管 1KB 小块。 | 05 章 |
 | **kmalloc** | — | 内核堆，分配任意大小小对象，类似用户态 malloc。 | 05 章 |
 | **shm** | Shared Memory | 共享内存，两进程映射同一物理页，用于零拷贝传大数据。 | 09/13 章 |
 | **缺页异常** | Page Fault | 访问了无映射的虚拟页触发的异常，内核借此按需分配物理页。 | 05 章 |
@@ -92,6 +92,22 @@
 | **上下文切换** | Context Switch | 保存当前进程寄存器、装载另一进程寄存器的过程。 | 07 章 |
 | **Zombie / 僵尸** | — | 已退出但未被父进程回收的进程，占一个进程表项。 | 07 章 |
 | **内核劫持** | — | 单任务 IPC 模式下，内核直接借用服务进程的主上下文执行回调。 | 09 章 |
+
+## 四之二、SMP 锁与 RCU
+
+| 术语 | 英文全称 | 含义与解释 | 出现于 |
+|---|---|---|---|
+| **BKL / 大内核锁** | Big Kernel Lock | 串行化所有内核入口的一把全局自旋锁。EwokOS 保留它：微内核临界区是微秒级，争用很低。 | 33 章 |
+| **RCU** | Read-Copy-Update | 读者无锁解引用已发布指针；写者把旧版本的释放推迟到每个核都经过静止态之后。EwokOS 实现了一个小巧的 "RCU-lite"。 | 33 章 |
+| **QS / 静止态** | Quiescent State | 可以证明本核不再持有 RCU 保护引用的点：上下文切换、返回用户态、进入 idle。 | 33 章 |
+| **宽限期** | Grace Period | 从撤发布到所有核都上报 QS 的窗口；延迟释放要等它结束。EwokOS 用代号计数器，由 1Hz 僵尸清扫推进。 | 33 章 |
+| **call_rcu** | — | 把"一个宽限期后释放对象"的回调排队；UP 构建立即执行。 | 33 章 |
+| **加速会合** | Expedited Rendezvous | stop-machine-lite：IPI 把所有核停到停靠点（刷本地 TLB + 代号戳 ack），发起者才能安全改指 PTE——解锁 SMP 页压缩。代号戳让背靠背量子间的旧 ack 立即失效（无 ABA 竞争）。 | 33 章 |
+| **TLB shootdown** | — | 改映射后的跨核 TLB 失效。完整 `flush_tlb()` 走 IPI/SBI 远端 fence；会合内只能用 `flush_tlb_local()`，否则停靠的核让它死锁。 | 23/33 章 |
+| **klockstat** | — | 基于 `SYS_KLOCK_STATS` 的 guest 工具：BKL 拿锁/争用计数、等待/持锁总量、最长持锁及其系统调用 site、log2-µs 持锁直方图；`-r` 清零、`-w` 测窗口。 | 33 章 |
+| **压缩量子** | Compaction Quantum | 可重启压缩扫描的一个工作量计费切片（校验检查 + `page_move` 尝试）；量子之间放下 BKL 与会合，大型搬移不再全程卡死其他核。 | 33 章 |
+| **reserve 分区** | Reserve Partition | 页空闲链表分段为 [general \| shm-reserve \| dma-reserve]：通用分配先耗 general RAM，其次 shm-reserve，最后 dma-reserve，不可移动的内核页进不了压缩必须赢得窗口的区间。 | 05/33 章 |
+| **页表池** | Page-Table Pool | 启动时切出的固定物理区域（`kalloc_pt_pool_init`），所有页表页经 `kalloc_page_table`/`kfree_page_table` 供应；页表不可移动（被 TABLE 描述符引用，refs==0），圈在一处才能保住 shm/dma 压缩窗口可赢。池耗尽回退 `kalloc_page`。 | 05/07/33 章 |
 
 ## 五、IPC 与微内核
 
@@ -148,7 +164,7 @@
 | **wsr / winr** | Workspace / Window Rect | 工作区矩形（应用绘制区）/ 窗口外框矩形（含标题栏、边框、阴影，由 xwm 计算）。 | 20 章 |
 | **frame_g** | Frame Graph | 每窗口的装饰层共享内存画布，xwm 在其上绘制标题栏/按钮/边框。 | 20 章 |
 | **热区 / frame areas** | — | 标题栏、关闭/最大化/最小化按钮、缩放角的命中测试矩形，xwm 计算、xserverd 缓存。 | 20 章 |
-| **主题 / theme** | — | 窗口外观风格包（ewokwm、misawm、openlook 等），由 `XTHEME` 选择。 | 13 章 |
+| **主题 / theme** | — | 窗口外观风格包（ewokwm、misawm、openlook 等），由 `/etc/x/x.json` 的 `"theme"` 键选择。 | 13 章 |
 | **ARGB** | Alpha-Red-Green-Blue | 每像素 32 位：8 位透明度+三通道颜色。 | 13 章 |
 | **字体渲染 / font** | — | 把字符轮廓转成像素点阵，由 fontd 服务提供。 | 13 章 |
 
@@ -168,9 +184,14 @@
 | **ir3** | — | mesa freedreno 面向 Adreno 的着色器编译器后端（a6xx 目标）。 | 27/28 章 |
 | **SASS** | Shader ASSembly | NVIDIA 原生 GPU 机器指令集（GA10B 上为 sm_87）。 | 27 章 |
 | **cubin** | CUDA binary | CUDA 二进制：装着编译好的 NVIDIA GPU 代码（SASS）与 kernel 元数据的 ELF 容器。 | 27/28 章 |
-| **PTX** | Parallel Thread Execution | NVIDIA 虚拟指令集；KUDA 不做 JIT——离线用 `nvcc -cubin` 编译。 | 28 章 |
+| **PTX** | Parallel Thread Execution | NVIDIA 虚拟指令集；KUDA 刻意不做 JIT——算子集封闭，离线用 `kudacc` 或 `nvcc -cubin` 编译（31 章；GA10B、raspi5 与 Adreno 690 已板级验证）。 | 28/31 章 |
 | **JIT** | Just-In-Time compilation | 即时编译：加载/运行时才编译，而非提前编译。 | 28 章 |
-| **QMD** | Queue Meta Data | 队列元数据：NVIDIA 的发射描述符（GA10B 上为 v3.0），描述 compute 发射的 grid/block/参数。 | 27/28 章 |
+| **QMD** | Queue Meta Data | 队列元数据：NVIDIA 的发射描述符（GA10B 上为 v3.0），描述 compute 发射的 grid/block/参数。 | 27/28/32 章 |
+| **CUDA Graph** | — | 计算图：录制一组内核发射及其依赖、之后一次调用回放；KUDA 实现 `cuGraph*` driver API 面（`kuGraph*`），节点只有 kernel/empty 两种。 | 32 章 |
+| **graph 实例化 / exec** | Graph instantiation / executable graph | 把建好/捕获的图变成可回放对象（`kuGraphInstantiate` → `CUgraphExec`）：拓扑序 + 后端预构建；`kuGraphLaunch` 回放 exec。 | 32 章 |
+| **流捕获 / stream capture** | — | 把发射录进 graph 而不提交（`kuStreamBeginCapture`/`EndCapture`）；KUDA 里是 `kuLaunchKernel` 上的一次标志检查，经 event fork/join（分叉/汇合）。 | 32 章 |
+| **门铃 / doorbell** | — | 通知 GPU 有新工作入队的寄存器写；GA10B 上 KUDA graph exec 为**整个批次只敲一次**（`defer_doorbell`）。 | 27/32 章 |
+| **QMD 模板 / QMD template** | — | GA10B 上 graph 实例化时为每个节点预构建的 QMD + cb0 镜像；exec 把它拷入队列槽，只补 cb0 地址与 release 载荷两个字段。 | 32 章 |
 | **CE** | Copy Engine | 拷贝引擎：NVIDIA 的 DMA 拷贝引擎，无需 GR falcon 即可 blit。 | 27 章 |
 | **VIC** | Video Image Compositor | 视频图像合成器：Tegra 的独立 2D 引擎（填充/blit/缩放/旋转），已集成进 xwin。 | 27 章 |
 | **GMMU** | Graphics Memory Management Unit | 图形内存管理单元：GPU 的 MMU；GA10B 有真的（v2），VideoCore 没有（直接用物理地址）。 | 27 章 |
@@ -184,6 +205,10 @@
 | **occupancy** | — | 占用率：给定寄存器/共享内存占用时每 SM 能装多少 block/warp；即 `kuOccupancy*` API。 | 28 章 |
 | **NDRange** | N-Dimensional Range | N 维执行范围：OpenCL 的 work-item 网格；每个 NDRange 一次 GPU 派发。 | 27 章 |
 | **KUDA** | — | EwokOS 的 CUDA driver API 兼容层（`ku*`/`KU_*` 前缀，保留 `CU*` 类型）。 | 28 章 |
+| **PyTorch 子集** | — | EwokOS 推理优先的 torch 兼容 API（`projects/PyTorch`）：tensor/nn/npz I/O 经 KUDA dispatch。 | 29 章 |
+| **libtorch.a** | — | 子集的 C 核心：tensor 生命周期/视图、CPU 算子、KUDA 设备胶水、算子→kernel dispatch。 | 29 章 |
+| **_torch** | — | 把 torch C 核心暴露给 Python 的静态 CPython builtin 扩展（本移植无 dlopen）。 | 29 章 |
+| **npz** | NumPy Zip archive | `.npy` 成员组成的非压缩 zip；子集的 save/load 格式（绝不用 pickle）。 | 29 章 |
 | **GEMV** | General Matrix-Vector multiply | 通用矩阵-向量乘：LLM decode 的带宽受限核心运算。 | 28 章 |
 | **RMSNorm** | Root Mean Square Normalization | 均方根归一化：Llama 系模型使用的归一化层。 | 28 章 |
 | **RoPE** | Rotary Position Embedding | 旋转位置编码：通过旋转 query/key 对施加的位置编码。 | 28 章 |
@@ -191,7 +216,17 @@
 | **GQA** | Grouped-Query Attention | 分组查询注意力：多个 query 头共享 key/value 头的注意力变体。 | 28 章 |
 | **LLM** | Large Language Model | 大语言模型：Transformer 文本模型；KUDA 算子集在 Adreno 690 上跑它们的 decode。 | 27/28 章 |
 | **tok/s** | tokens per second | 每秒 token 数：decode 吞吐度量。 | 28 章 |
-| **Q4_K_M / Q6_K** | — | llama.cpp 的 K-quant 权重格式（4/6 位、按张量混合精度）。 | 28 章 |
+| **Q4_K_M / Q6_K** | — | llama.cpp 的 K-quant 权重格式（4/6 位、按张量混合精度）。 | 28/29/30 章 |
+| **vLLM 子集** | — | EwokOS 的 vLLM 兼容服务层（`projects/vLLM`）：torch 子集之上的 continuous-batching 引擎 + OpenAI 兼容 HTTP 服务器。 | 30 章 |
+| **_vllm** | — | 把 `projects/llm` 的 GGUF 解析/反量化与 tokenizer C 库桥接进 vllm 包的静态 CPython builtin。 | 30 章 |
+| **GGUF** | GPT-Generated Unified Format | llama.cpp 的模型容器：元数据 + 张量（含 K-quant）；vLLM 的加载格式之一。 | 30 章 |
+| **safetensors** | — | HuggingFace 的张量容器（JSON 头 + 原始数据，不用 pickle）；vLLM 的加载格式之一。 | 30 章 |
+| **KV cache** | Key/Value cache | 键/值缓存：缓存每 token 的 attention key/value，decode 无需重算前缀。 | 30 章 |
+| **paged KV / 块表** | — | 把 KV cache 切成固定大小的块；块表把逻辑块映射到引用计数的物理块，支撑 CoW 共享与前缀缓存。 | 30 章 |
+| **continuous batching** | — | 连续批处理：一次引擎 step 内混合 prefill 与 decode，新请求无需等待即可加入运行中的 batch。 | 30 章 |
+| **prefill / decode** | — | 预填充（一次处理全部 prompt token）与逐 token 生成两个阶段。 | 30 章 |
+| **SSE** | Server-Sent Events | 服务器推送事件：以 `data:` 行流式返回的 HTTP 格式；OpenAI `"stream": true` 的传输格式，以 `data: [DONE]` 收尾。 | 30 章 |
+| **FCFS** | First Come, First Served | 先来先服务：vLLM 子集的调度顺序。 | 30 章 |
 | **WPR** | Write Protected Region | 写保护区：GA10B 固件启动所用的安全 carve-out（WPR1）。 | 27 章 |
 | **PMU** | Power Management Unit | 电源管理单元：GA10B 上跑 RTOS 的电源微控制器；其 dmesg 环必须被 ack。 | 27 章 |
 | **FECS / GPCCS** | Front End / GPC Context Switch | 前端/GPC 上下文切换：负责上下文切换的 GR falcon 微控制器，启动时做 HS 签名。 | 27 章 |
@@ -209,7 +244,7 @@
 | **工具链 / toolchain** | — | 交叉编译器+汇编器+链接器的集合（如 aarch64-none-elf-gcc）。 | 02 章 |
 | **QEMU** | Quick Emulator | 开源硬件模拟器，免真机即可运行系统。 | 02 章 |
 | **rootfs** | Root Filesystem | 根文件系统镜像，含系统所有文件，烧进 SD 卡。 | 12 章 |
-| **init** | — | 1 号进程，所有用户进程的祖先，负责拉起整个系统。 | 11 章 |
+| **init** | — | 0 号进程（EwokOS 的进程编号从 0 开始），所有用户进程的祖先，负责拉起整个系统。 | 11 章 |
 | **shell** | — | 命令行解释器，读取用户输入并执行命令。 | 11 章 |
 | **自旋锁 / spinlock** | — | 忙等待式互斥锁，适合内核短临界区（尤其 SMP）。 | 07/09 章 |
 | **临界区** | Critical Section | 同一时刻只允许一个执行流进入的代码段。 | 07 章 |

@@ -4,14 +4,16 @@
 >
 > Goal: take stock of the libraries shipped in the "extension"
 > submodule outside the core system — `projects` (more applications):
-> SDL2, an HTML engine, 3D, physics, a multimedia framework… This is the
+> SDL2, an HTML engine, 3D, a multimedia framework… This is the
 > fourth article of the "ewokos series", following [18](18-libs.md)'s
 > core libraries.
 
 There used to be a second extension submodule, `sw.extra`; it has been
 **removed**. Its useful parts were absorbed into the main tree (curses
 into `system/gui/libs/`, SDL2/browser/git into `projects/`), and the rest
-(calculator, calendar, doom, mario_vm) was dropped. What remains is
+(the old calculator/calendar ports, doom, mario_vm) was dropped —
+calculator and calendar have since returned as maintained native apps
+under `projects/apps/`. What remains is
 `projects`: an **independent git submodule**, not part of the core
 `system/` build chain, enabled on demand. It vendors a batch of
 "heavyweight" third-party libraries for advanced applications (a
@@ -90,10 +92,10 @@ libraries are **not in the core build chain** — they compile together with
 their own applications.
 
 > Note: `projects/Makefile`'s `DIRS` lists everything built by default
-> (sdl2, minivmac, macemu, nesemu, opengl, opencl, vulkan, imgui, games,
-> ereader, video, cube, oled_saver, camera, browser, git, re3; saver and
-> nx11 are currently commented out). To build or clean only
-> selected projects, use `make projs <dir> ...` / `make clean projs <dir> ...`
+> (sdl2, minivmac, macemu, nesemu, opengl, opencl, vulkan, imgui, 3dapps, games,
+> apps, ereader, video, camera, browser, git, lighttpd, bash, nx11, re3,
+> Python, PyTorch, vLLM). To build or
+> clean only selected projects, use `make projs <dir> ...` / `make clean projs <dir> ...`
 > from the machine's `system/` directory (see 19.5).
 
 ### browser — Web Browsing
@@ -109,18 +111,6 @@ their own applications.
 The corresponding app:
 [projects/browser/apps/xBrowser](../../projects/browser/apps/).
 
-### saver — Screensaver (2D Physics + GL Math)
-
-[projects/saver/libs/](../../projects/saver/libs/):
-
-| Library | Purpose |
-|----|------|
-| **cglm** | the OpenGL math library (C edition): vectors, matrices, quaternions, affine transforms, projections, etc. — the foundation of 3D/2D graphics computation |
-| **ferox** | a 2D rigid-body physics engine (the `FR_`-prefixed API): worlds, collision detection (broadphase), dynamics, friction |
-
-The corresponding app:
-[projects/saver/apps/saver](../../projects/saver/apps/).
-
 ### opengl — Software 3D Rendering
 
 [projects/opengl/libs/](../../projects/opengl/libs/):
@@ -132,7 +122,7 @@ The corresponding app:
 | **glcommon** | general GL helpers to go with portablegl (math, meshes, texture loading, etc.) |
 
 The corresponding apps
-([projects/opengl/apps/](../../projects/opengl/apps/)): classic 3D demos
+([projects/3dapps/opengl/](../../projects/3dapps/opengl/)): classic 3D demos
 like `3ddemo`, `gears`, `matrix`, `Fireworks`, `imgui_demo`.
 
 ### video — Video Playback
@@ -148,15 +138,39 @@ The corresponding app:
 [projects/video/apps/VideoPlayer](../../projects/video/apps/), plus the
 library's own [bin/mp4player.c](../../projects/video/libs/ffmpeg/bin/).
 
-### Emulators and Games (No Dedicated libs)
+### Desktop Apps, Emulators and Games (No Dedicated libs)
+
+[projects/apps/](../../projects/apps/) holds the desktop apps relocated
+from `system/xwin/apps/`: `calculator`, `calendar`, `clock`, and
+`SndPlayer` (an audio player linking the SDK's minimp3/vorbis/ogg).
 
 The **macemu / nesemu / minivmac** (emulators) and **games** (`cards`,
 `mine`) in `projects` **don't carry their own `libs/`
-directories**: they link the core libraries directly (`EWOK_LIBC` /
+directories** either: they link the core libraries directly (`EWOK_LIBC` /
 `EWOK_LIB_GRAPH` / `EWOK_LIB_X`); the few needing multimedia capabilities
 additionally link the SDL2 family from `projects/sdl2`. Their source code
 itself is a fine example of "porting
 + adapting to EwokOS", suitable for advanced reading.
+
+### lighttpd — Web Server and Web Console
+
+[projects/lighttpd/](../../projects/lighttpd/) is a static port of upstream
+lighttpd 1.4.85 (the `upstream/` tree is kept at zero local diff). TLS comes
+from the native `mod_wolfssl` module against the in-tree wolfSSL
+(`system/network/libs/wolfssl`) — no OpenSSL anywhere. The port layer
+(`port/ewokos/`) supplies `config.h`, static module registration, and ELF
+CGI wrappers for `sysinfo`/`top`/`svcinfo` (their `-j` JSON output modes
+feed the pages). The bundled `www/` docroot is a small web console: a live
+system dashboard, process top, service list, and a browser-based terminal.
+
+### PyTorch — torch-Compatible Inference on KUDA
+
+[projects/PyTorch/](../../projects/PyTorch/) is an inference-first,
+PyTorch-compatible `torch` subset: a `libtorch.a` C core, a static `_torch`
+CPython builtin and a pure-Python `torch`/`torch.nn` package, with operators
+dispatching through KUDA ([28](28-kuda.md)) on the CPython 3.12 port. A
+project milestone — the first framework-level API on the compute layer; see
+[29 PyTorch on KUDA](29-pytorch.md).
 
 ## 19.4 Extension-Library Quick Reference
 
@@ -166,11 +180,10 @@ itself is a fine example of "porting
 | write games/multimedia with SDL (cross-platform) | SDL2 + image/mixer/ttf/gfx | `projects/sdl2` |
 | embed web/video widgets in a window | widget++ (WidgetWebview/WidgetVideo) | `projects/video/libs/widget++` |
 | render HTML/CSS pages | litehtml + gumbo | `projects/browser/libs` |
-| do 3D/2D graphics math | cglm | `projects/saver/libs` |
-| add 2D physics (collisions, rigid bodies) | ferox | `projects/saver/libs` |
 | run 3D without a GPU (software OpenGL) | portablegl + glcommon | `projects/opengl/libs` |
 | add a debug UI to a 3D program | imgui (Dear ImGui) | `projects/opengl/libs` |
 | decode/play audio and video | ffmpeg | `projects/video/libs` |
+| serve pages / a live web console over HTTP(S) | lighttpd + wolfSSL | `projects/lighttpd` |
 
 ## 19.5 How to Use the Extension Libraries
 
@@ -214,7 +227,7 @@ Extension libraries don't go into the core rootfs; the usage is
   multimedia), the browser and git live in `projects`, and vim was
   rewritten as a small standalone editor in `system/gui/bin`;
 - **projects** (the ewokos.projects submodule): libraries travel with their
-  apps — browser uses `litehtml`+`gumbo`, saver uses `cglm`+`ferox`, opengl
+  apps — browser uses `litehtml`+`gumbo`, opengl
   uses `portablegl`+`imgui`+`glcommon`, video uses `ffmpeg` and the
   `widget++` extension widgets (WidgetWebview/WidgetVideo); emulators and
   games link the core libraries directly;

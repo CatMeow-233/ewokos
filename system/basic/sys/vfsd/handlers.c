@@ -81,9 +81,13 @@ static void do_vfs_get_parent(int32_t pid, proto_t* in, proto_t* out) {
     pthread_rwlock_rdlock(&_vfs_lock);
     vfs_node_t* node = vfs_get_node_by_id(node_id);
     /* Backend operations can inspect the parent directly without resolving
-     * a path and synchronously re-entering the same filesystem driver. */
+     * a path and synchronously re-entering the same filesystem driver.
+     * Regular clients need the walk too (fchdir/getcwd resolve an fd back
+     * to its absolute path): grant it when the node itself is readable,
+     * mirroring do_vfs_get_by_node above. */
     if(node != NULL && node->father != NULL &&
-            get_mount_pid(node) == vfs_fd_owner_pid(pid)) {
+            (get_mount_pid(node) == vfs_fd_owner_pid(pid) ||
+            vfsd_check_access(pid, &node->fsinfo, R_OK) == 0)) {
         parent_id = vfs_get_node_id(node->father);
         vfs_fill_node_fsinfo(node->father, &info);
     }
@@ -669,7 +673,9 @@ static void do_vfs_get_mount_by_id(proto_t* in, proto_t* out) {
     int32_t res = vfsd_get_mount_by_id(proto_read_int(in), &mount);
     pthread_rwlock_unlock(&_vfs_lock);
     if(res != 0) {
-        PF->addi(out, -1);
+        /* pass FS_MOUNT_ITER_END through: scanners stop on it, while -1
+         * (free slot inside the table) only skips one id */
+        PF->addi(out, res);
         return;
     }
     PF->addi(out, 0)->add(out, &mount, sizeof(mount_t));

@@ -4,6 +4,7 @@
 #include <mm/dma.h>
 #include <mm/mmu.h>
 #include <mm/mmudef.h>
+#include <kernel/cap.h>
 #include <kernel/kernel.h>
 #include <kernel/hw_info.h>
 #include <kernel/proc.h>
@@ -89,10 +90,14 @@ static ewokos_addr_t shm_phy_size = 0;
 static ewokos_addr_t shm_phys_alloc(uint32_t pages, uint32_t nocache) {
     if(shm_phy_size == 0)
         return 0;
-    ewokos_addr_t paddr = mm_alloc_contig(pages * PAGE_SIZE,
-            shm_phy_base, shm_phy_size);
+    /* may_yield == 0: _shm_spin is held across this call, so the compaction
+       must not drop the kernel lock between quanta (BKL <-> _shm_spin order
+       inversion would deadlock against a core spinning here under the BKL). */
+    ewokos_addr_t paddr = mm_alloc_contig((ewokos_addr_t)pages * PAGE_SIZE,
+            shm_phy_base, shm_phy_size, 0);
     if(paddr == 0)
         return 0;
+
     memset((void*)P2V(paddr), 0, (ewokos_addr_t)pages * PAGE_SIZE);
     if(nocache)
         dma_pages_set_attr(paddr, pages, PTE_ATTR_NOCACHE);
@@ -175,6 +180,15 @@ void shm_init() {
     cap = ALIGN_DOWN(cap, PAGE_SIZE);
     if(shm_phy_size > cap)
         shm_phy_size = cap;
+
+    /* Keep the range winnable: the LIFO page free list is consumed head-first
+       and its head is the top of RAM, so without protection general kernel
+       allocation (page tables, refs == 0 and unmovable) fills exactly this
+       range and compaction can never claim a window here. Register it as a
+       reserve (free pages stay usable by everyone, they are just handed out
+       after general RAM; the dma range is consumed even later). */
+    if(shm_phy_size != 0)
+        kalloc_reserve_range(shm_phy_base, shm_phy_base + shm_phy_size, 0);
 }
 
 static share_mem_t* shm_new(void) {
@@ -230,6 +244,7 @@ static int32_t shm_alloc(int32_t key, uint32_t size, int32_t flag) {
     uint32_t pages = (size / PAGE_SIZE);
     if((size % PAGE_SIZE) != 0)
         pages++;
+    const uint64_t bytes = (uint64_t)pages * PAGE_SIZE;
 
     /* grab the contiguous physical run up front; strict failure when no
        contiguous run can be obtained (never fall back to scattered pages,
@@ -252,7 +267,7 @@ static int32_t shm_alloc(int32_t key, uint32_t size, int32_t flag) {
             tmp = shm_new();
             if(tmp != NULL) {
                 tmp->pages = i->pages -  pages;
-                tmp->addr = i->addr + (pages * PAGE_SIZE);
+                tmp->addr = i->addr + (ewokos_addr_t)bytes;
                 i->pages = pages;
                 tmp->next = i->next;
                 tmp->prev = i;
@@ -265,7 +280,8 @@ static int32_t shm_alloc(int32_t key, uint32_t size, int32_t flag) {
         }
     }
     else { // not found, need to expand pages for new block.
-        if((addr + (ewokos_addr_t)pages * PAGE_SIZE) > (SHM_BASE + SHM_MAX_SIZE)) {
+        const uint64_t shm_end = (uint64_t)SHM_BASE + (uint64_t)SHM_MAX_SIZE;
+        if((uint64_t)addr > shm_end || bytes > shm_end - (uint64_t)addr) {
             shm_phys_free(paddr, pages, nocache);
             return -1;
         }
@@ -308,7 +324,7 @@ static int32_t shm_alloc(int32_t key, uint32_t size, int32_t flag) {
     i->pages = pages;
 
     if(addr == shmem_tail)
-        shmem_tail += pages * PAGE_SIZE;
+        shmem_tail += (ewokos_addr_t)bytes;
 
     /* ids come from a counter that wraps on a long-lived system: never hand
        out one that is not positive or that a live segment still carries
@@ -387,13 +403,13 @@ static share_mem_t* shm_item_by_addr(void* addr) { //get shm item by addr.
     return NULL;
 }
 
-uint32_t shm_alloced_size(void) {
-    uint32_t ret = 0;
+uint64_t shm_alloced_size(void) {
+    uint64_t ret = 0;
     shm_lock();
     share_mem_t* i = _shm_head;
     while(i != NULL) {
         if(i->used) {
-            ret += i->pages * PAGE_SIZE;
+            ret += (uint64_t)i->pages * PAGE_SIZE;
         }
         i = i->next;
     }
@@ -555,7 +571,7 @@ void* shm_proc_map(proc_t* proc, int32_t id) {
         addr += PAGE_SIZE;
     }
     flush_tlb_range(it->addr, it->pages);
-    proc->info.shm_size += it->pages * PAGE_SIZE;
+    proc->info.shm_size += (uint64_t)it->pages * PAGE_SIZE;
     it->refs++;
     shm_unlock();
     return (void*)it->addr;
@@ -581,8 +597,9 @@ static int32_t shm_proc_unmap_it(proc_t* proc, share_mem_t* it, bool free_it) {
     /* Must complete on other cores before refs can drop/free_item can recycle
      * the physical pages. The SHM lock serializes this entire transaction. */
     flush_tlb_range(it->addr, it->pages);
-    if(proc->info.shm_size > (it->pages*PAGE_SIZE))
-        proc->info.shm_size -= it->pages * PAGE_SIZE;
+    const uint64_t bytes = (uint64_t)it->pages * PAGE_SIZE;
+    if(proc->info.shm_size > bytes)
+        proc->info.shm_size -= bytes;
     else
         proc->info.shm_size = 0;
 

@@ -48,8 +48,35 @@ enum {
 	X_DCNTL_NEXT_FOCUS,
 	X_DCNTL_CLOSE_FOCUS,
 	X_DCNTL_LAUNCHER,
-	X_DCNTL_GET_EVT_NODE
+	X_DCNTL_GET_EVT_NODE,
+	/*query the global pointer position (three ints: validity marker 1,
+	  then x, y in desktop pixels).  Mouse events are routed only to the
+	  window under the pointer, so a client that needs the position while
+	  the pointer is elsewhere (the NX11 XQueryPointer poll, classic xeyes)
+	  asks for it here instead.  An old server returns an empty proto, so
+	  the marker lets the client fall back instead of reading (0,0).*/
+	X_DCNTL_GET_POINTER,
+	/*setup X pane: read / persist the x.json server config. SET_CONF must
+	  run inside xserverd (uid sys): /etc/x/x.json is staged daemon-writable
+	  and the session user's setup app has no W permission on it. Theme and
+	  xwm apply live; hidpi / hidpi_scale / logo / fps_async take effect on
+	  the next server restart. GET_CONF replies a validity marker 1 then
+	  x_conf_info_t, so an old server's empty reply is detectable.*/
+	X_DCNTL_GET_CONF,
+	X_DCNTL_SET_CONF
 };
+
+/*config snapshot exchanged over X_DCNTL_GET_CONF / X_DCNTL_SET_CONF.
+  Field sizes mirror THEME_NAME_MAX (xtheme.h) and FS_FULL_NAME_MAX
+  (fsinfo.h) without pulling those headers into every xcntl.h consumer.*/
+typedef struct {
+	char theme[64];
+	char xwm[512];  /*bare name (resolved under /sbin/x/xwm) or full path; empty = none*/
+	char logo[512];
+	bool hidpi;
+	float hidpi_scale;
+	bool fps_async;
+} x_conf_info_t;
 
 enum {
 	XWIN_STATE_NORMAL = 0,
