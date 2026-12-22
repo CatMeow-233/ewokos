@@ -27,8 +27,8 @@ discrete GPU. The two upstream fixes the fork used to carry in that file are
 upstream since `f79e78c`. Details are in `README_5090.md`.
 
 Everything on this page was checked only on an x86-64 Linux host without a
-GPU (gcc 13, clang 18, Python 3.13 with numpy). The bring-up commands in section 1 ran there only
-against a mock driver and a fake `nvcc`. **Nothing was run on a GPU or
+GPU (gcc 13, clang 18, Rust 1.97, Python 3.13 with numpy). The programs ran there only against a mock
+driver; the kernels were compiled with NVIDIA's `nvcc` 13.5.79 but not executed. **Nothing was run on a GPU or
 verified on an RTX 5090.**
 
 ---
@@ -53,17 +53,22 @@ reports kernel faults as 719 is not verified on the card.
 | Compile kernels for sm_120 | `sh kuda/scripts/build_cubins_sm120.sh` | `kuda/cubin/sm_120/ops.cubin`, experimental `llm/build/cubin_sm_120/ops_x.cubin` |
 | Build the stable programs | `sh llm/scripts/build_linux_5090.sh` | `llm/build/linux_5090/{llm,llm_server}` |
 
-**Status:** the code is written and tested on the host against a **mock
-driver** (`kuda/backends/cuda_driver_b1/tests/mock_cuda/`) and a fake `nvcc`.
-No kernel has been compiled with a real `nvcc`, no cubin for sm_120 exists in
-the tree, and nothing has run on a card yet. The bring-up order, exit codes
+**Status:** the code is written and executed on the host only against a **mock
+driver** (`kuda/backends/cuda_driver_b1/tests/mock_cuda/`). With NVIDIA's
+`nvcc` 13.5.79 all 56 stable kernel files and the 8 experimental ones compile
+for sm_120, and the shim compiles without warnings against the real `cuda.h`;
+no cubin for sm_120 is kept in the tree, and nothing has run on a card yet.
+sm_120 has no native 4-bit matrix instruction: `ptxas` emulates the one the
+Q4_K kernels use, so they will be slower than numbers scaled from Orin.
+`KUDA_CUDA_IMPL=rust` builds the programs with a Rust version of the shim that
+can replay a token's launches as a few CUDA graph launches (opt-in; section 3). The bring-up order, exit codes
 and the checklist for the first run on the card are in
 [`README_5090.md`](../../projects/kuda/backends/cuda_driver_b1/README_5090.md).
 
 ## 2. The offline gate: `check_host.sh`
 
 `llm/scripts/check_host.sh` runs every offline check in one go. It needs no
-GPU and no CUDA Toolkit. It runs six steps in order:
+GPU and no CUDA Toolkit. It runs seven steps in order:
 
 | Step | What it checks | Script |
 |---|---|---|
@@ -73,6 +78,7 @@ GPU and no CUDA Toolkit. It runs six steps in order:
 | `api` | API lock: the stable headers `kuda.h`, `kuda_sim.h`, `llm.h`, `gguf.h`, `tok.h` may only gain items | `llm/scripts/host/api_lock.sh` |
 | `x` | all tests of the experimental tier | `llm/experimental/tests/run.sh` |
 | `abi` | kernel parameter layout of the experimental kernels (clang PTX vs. the simulator's table) | `kuda/experimental/ops/tests/abi_check.sh` |
+| `rust` | the Rust workspace: the SIMD runtime of the `formula` module against its C version, and the Rust shim against the C shim on a mock driver that executes the kernels (skipped without cargo) | `llm/experimental/rust/tests/run.sh` |
 
 Run it from the **main repository root**. The script finds its own tree, and
 the main repository's `system/` directory is found next to `projects/` by
@@ -210,6 +216,15 @@ python3 -B llm/experimental/formula/py/fnetpy.py check llm/build/fnet_demo/small
 Both checks print
 `格式正確：inputs 4、outputs 2、tables 2、係數 68 個、depth 2 到 2、support 最多 2 個`
 ("format correct: ..."). `-B` keeps Python bytecode out of the source tree.
+
+**The Rust workspace** (`llm/experimental/rust/`, no external crates) holds two
+crates. `fnet` evaluates `.fnet` models with AVX2 or AVX-512, one input at a
+time or in batches, and matches the C evaluator bit for bit. `kuda-cuda` is the
+Rust version of the Route B1 shim: the same 24 functions, plus a mode that
+records launches and replays a repeated sequence as one CUDA graph. Its results
+equal the C shim's on the executing mock driver; whether it is faster on the
+card is to be measured. See
+[`llm/experimental/rust/README.md`](../../projects/llm/experimental/rust/README.md).
 
 **Modules by convention.** An experimental module is a directory
 `llm/experimental/<name>/` with `include/`, `src/*.c`, `tests/test_*.c` and

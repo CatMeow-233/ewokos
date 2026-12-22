@@ -21,8 +21,8 @@
 与 `LLM_HOST_UNIFIED_PTR`（“设备指针就是主机指针”，只用于模拟器），这样 `-DLLM_HOST -DLLM_REAL_CUDA` 能为独立显卡构建。
 分支以前在这个文件里带着的两处上游修正，从 `f79e78c` 起已经在上游里。细节见 `README_5090.md`。
 
-本页的所有内容只在一台没有 GPU 的 x86-64 Linux 主机上检查过（gcc 13、clang 18、带 numpy 的 Python 3.13）。
-第 1 节的上机命令在那里只对假驱动和假的 `nvcc` 运行过。
+本页的所有内容只在一台没有 GPU 的 x86-64 Linux 主机上检查过（gcc 13、clang 18、Rust 1.97、带 numpy 的 Python 3.13）。
+程序在那里只对假驱动运行过；核心用 NVIDIA 的 `nvcc` 13.5.79 编译过，但没有执行过。
 **没有任何东西在 GPU 上运行过，也没有在 RTX 5090 上验证过。**
 
 ---
@@ -43,16 +43,18 @@ CUDA driver API 实现：构建时用 `kuda/backends/cuda_driver_b1/`（`kuda_cu
 | 为 sm_120 编译核心 | `sh kuda/scripts/build_cubins_sm120.sh` | `kuda/cubin/sm_120/ops.cubin`，实验模块 `llm/build/cubin_sm_120/ops_x.cubin` |
 | 构建稳定版程序 | `sh llm/scripts/build_linux_5090.sh` | `llm/build/linux_5090/{llm,llm_server}` |
 
-**现状：** 代码已写完，只在主机上对**假驱动**
-（`kuda/backends/cuda_driver_b1/tests/mock_cuda/`）和假的 `nvcc` 测试过。
-没有用真正的 `nvcc` 编译过任何核心，树里没有任何 sm_120 的 cubin，也还没有在
-显卡上运行过。上机顺序、退出码与第一次上机的检查清单见
+**现状：** 代码已写完，在主机上只对**假驱动**
+（`kuda/backends/cuda_driver_b1/tests/mock_cuda/`）运行过。用 NVIDIA 的 `nvcc` 13.5.79，
+56 个稳定核心文件与 8 个实验核心文件都能编成 sm_120，转接层对真的 `cuda.h` 编译没有警告；
+树里不放 sm_120 的 cubin，也还没有在显卡上运行过。sm_120 没有原生的 4 位矩阵指令：Q4_K 核心用的那一条
+由 `ptxas` 改成子程序模拟，所以会比按 Orin 推算的慢。构建时设 `KUDA_CUDA_IMPL=rust` 改用 Rust 版转接层，
+它可以把一个 token 的发射合并成少数几次 CUDA graph 发射（可选；见第 3 节）。上机顺序、退出码与第一次上机的检查清单见
 [`README_5090.md`](../../projects/kuda/backends/cuda_driver_b1/README_5090.md)。
 
 ## 2. 离线检查：`check_host.sh`
 
 `llm/scripts/check_host.sh` 一次跑完全部离线检查，不需要 GPU，也不需要
-CUDA Toolkit。它依序执行六个步骤：
+CUDA Toolkit。它依序执行七个步骤：
 
 | 步骤 | 检查什么 | 脚本 |
 |---|---|---|
@@ -62,6 +64,7 @@ CUDA Toolkit。它依序执行六个步骤：
 | `api` | API 锁：稳定头文件 `kuda.h`、`kuda_sim.h`、`llm.h`、`gguf.h`、`tok.h` 只能新增 | `llm/scripts/host/api_lock.sh` |
 | `x` | 实验层的全部测试 | `llm/experimental/tests/run.sh` |
 | `abi` | 实验核心的参数布局（clang 生成的 PTX 对照模拟器的描述表） | `kuda/experimental/ops/tests/abi_check.sh` |
+| `rust` | Rust 工作区：`formula` 模块的 SIMD 运行时对照 C 版，Rust 版转接层在会执行核心的假驱动上对照 C 版（没有 cargo 时略过） | `llm/experimental/rust/tests/run.sh` |
 
 在**主仓库根目录**执行。脚本自己找到所在的树；主仓库的 `system/` 目录默认在
 `projects/` 旁边找（在别处时设 `EWOKOS_SYS=<主仓库>/system`）：
@@ -167,6 +170,11 @@ python3 -B llm/experimental/formula/py/fnetpy.py check llm/build/fnet_demo/small
 两次检查都印出
 `格式正確：inputs 4、outputs 2、tables 2、係數 68 個、depth 2 到 2、support 最多 2 個`
 （“格式正确：……”）。`-B` 让 Python 字节码不进源码树。
+
+**Rust 工作区**（`llm/experimental/rust/`，不依赖外部 crate）有两个 crate。`fnet` 用 AVX2 或 AVX-512 求值 `.fnet` 模型，
+可以一次一个输入或成批，和 C 求值器逐位相同。`kuda-cuda` 是路线 B1 转接层的 Rust 版：同样的 24 个函数，另有一个模式把发射记录下来，
+重复的序列以一个 CUDA graph 重播。它在会执行核心的假驱动上和 C 版结果相同；在显卡上是否更快有待实测。见
+[`llm/experimental/rust/README.md`](../../projects/llm/experimental/rust/README.md)。
 
 **按惯例找到的模块。** 实验模块是一个目录 `llm/experimental/<名称>/`，里面有 `include/`、
 `src/*.c`、`tests/test_*.c`，以及可有可无的工具 `bin/<工具>.c`；不用改任何清单就会被找到。
