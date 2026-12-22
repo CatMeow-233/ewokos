@@ -55,7 +55,7 @@ reports kernel faults as 719 is not verified on the card.
 
 **Status:** the code is written and executed on the host only against a **mock
 driver** (`kuda/backends/cuda_driver_b1/tests/mock_cuda/`). With NVIDIA's
-`nvcc` 13.5.79 all 56 stable kernel files and the 8 experimental ones compile
+`nvcc` 13.5.79 all 56 stable kernel files and the 12 experimental ones compile
 for sm_120, and the shim compiles without warnings against the real `cuda.h`;
 no cubin for sm_120 is kept in the tree, and nothing has run on a card yet.
 sm_120 has no native 4-bit matrix instruction: `ptxas` emulates the one the
@@ -103,14 +103,13 @@ headers) are reported as skipped (not as failures); the last line is then
 check checked nothing. On the current tree both compilers give
 `結果：全部通過` (after the merge this was run in a copy of `projects/`; running
 from the main repository root as shown was last checked before it); the `x`
-step reports `12 項，檢查通過 6492、失敗 0` (12 rows, 6492 passing checks).
+step reports `24 項，檢查通過 7786、失敗 0` (24 rows, 7786 passing checks).
 Some sub-checks of the `formula` module (section 3) need things a host may
 lack, such as `python3` 3.8 or later with numpy, a C++ compiler, or a clang
 that can emit AArch64 assembly. On a host without one of them that sub-check is
 skipped, the `x` step is reported as partly skipped, and the last line is
 `結果：通過（1 項部分略過：x）` with exit code 0. That is expected and not a
-failure, but the skipped sub-check checked nothing. For example, with no
-`python3` on `PATH` the `x` step reports 13 rows and 6486 passing checks.
+failure, but the skipped sub-check checked nothing.
 Options (`--only`, `--skip`, `--list`, ...), statuses and every form of the
 last line are in [`llm/scripts/README.md`](../../projects/llm/scripts/README.md).
 
@@ -127,10 +126,25 @@ enforces this mechanically: `api` locks the headers, `selftest` compares the
 stable engine with its baselines, `b1` checks that every user calls only the
 24 `ku*` functions the shim provides. The experimental tier has its own
 versioned headers, its own tool `llm_x`, its own tests, and its own kernel
-module **`ops_x`**: 8 kernels, one per `kuda/experimental/ops/x_<name>.cu`.
+module **`ops_x`**: 12 kernels, one per `kuda/experimental/ops/x_<name>.cu`.
 The simulator runs their C twins (the same `.cu` compiled as C); on the card
-`ops_x.cubin` is loaded separately from `ops.cubin`. The kernels are
-reference grade: correct and simple, not tuned.
+`ops_x.cubin` is loaded separately from `ops.cubin`. Eight kernels are
+reference grade: correct and simple, not tuned. The other four (`x_q4k_mv`,
+`x_q6k_mv`, `x_attn_split`, `x_argmax`) are written for sm_120 as replacements
+of stable kernels in the extended engine below. Their GPU bodies run on the
+host in a SIMT emulator (`kuda/experimental/emu/`), which compares them bit for
+bit with a written-out reference and reports races and out-of-bounds accesses.
+
+**The extended engine for `llm` and `llm_server`.** Building with
+`LLM_ENGINE=ext` links both programs with the unmodified `llm.c` plus a launch
+hook; the default, `LLM_ENGINE=stable`, is the build as before. The extended
+engine samples with a faster function that returns the same tokens as the
+stable one, bit for bit. `LLM_X5090=1` at run time also turns on the launch
+profile and the four kernels for the card; three of the four round differently
+from the stable kernels, within the bounds of the tests. The `x` step compares
+the two engines through the self-test, token generation and the server. Its
+order of trials on the card is step 6 of
+[`README_5090.md`](../../projects/kuda/backends/cuda_driver_b1/README_5090.md).
 
 The three algorithms (code in `llm/experimental/speed/`):
 
@@ -233,7 +247,7 @@ optional tools `bin/<tool>.c`; it is found without editing any list.
 `fnetc` is built). Each test gets three environment variables: `X_MOD_BIN`
 (the built tools), `X_MOD_SRC` (the tree's `llm/experimental`, read only) and
 `X_TEST_CC` (the C compiler). The summary of the `x` step has one row per test
-(on the current tree 12 rows, among them `test_ceql` with 85 checks and
+(on the current tree 24 rows, among them `test_ceql` with 85 checks and
 `test_formula` with 346). It can also show three other kinds of row: a failed
 `tool:<name>` row for a tool that did not build; a skipped `mod:<name>` row
 for a module that has sources or tools but no test; and a skipped

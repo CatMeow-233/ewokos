@@ -45,7 +45,7 @@ CUDA driver API 实现：构建时用 `kuda/backends/cuda_driver_b1/`（`kuda_cu
 
 **现状：** 代码已写完，在主机上只对**假驱动**
 （`kuda/backends/cuda_driver_b1/tests/mock_cuda/`）运行过。用 NVIDIA 的 `nvcc` 13.5.79，
-56 个稳定核心文件与 8 个实验核心文件都能编成 sm_120，转接层对真的 `cuda.h` 编译没有警告；
+56 个稳定核心文件与 12 个实验核心文件都能编成 sm_120，转接层对真的 `cuda.h` 编译没有警告；
 树里不放 sm_120 的 cubin，也还没有在显卡上运行过。sm_120 没有原生的 4 位矩阵指令：Q4_K 核心用的那一条
 由 `ptxas` 改成子程序模拟，所以会比按 Orin 推算的慢。构建时设 `KUDA_CUDA_IMPL=rust` 改用 Rust 版转接层，
 它可以把一个 token 的发射合并成少数几次 CUDA graph 发射（可选；见第 3 节）。上机顺序、退出码与第一次上机的检查清单见
@@ -81,12 +81,11 @@ sh projects/llm/scripts/check_host.sh --cc clang
 步骤、`b1` 的部分小项和 `x` 的三行（稳定版 CLI 现在需要 `system/` 的头文件）列为“略过”（不算失败）；这时最后一行是
 `結果：通過（1 項略過；2 項部分略過：b1 x）`、退出码 0，而略过的检查等于没有检查。
 在当前的树上，两种编译器都是 `結果：全部通過`（合并之后是在 `projects/` 的副本里跑的；按上面那样从主仓库根目录执行，最后一次检查是在合并之前）；
-`x` 步骤报告 `12 項，檢查通過 6492、失敗 0`（12 行、6492 项检查通过）。
+`x` 步骤报告 `24 項，檢查通過 7786、失敗 0`（24 行、7786 项检查通过）。
 `formula` 模块（第 3 节）有些小项需要主机上不一定有的东西，例如 3.8 以上带 numpy 的
 `python3`、C++ 编译器、能生成 AArch64 汇编的 clang。主机缺少其中一样时，那个小项被略过，
 `x` 步骤列为部分略过，最后一行是 `結果：通過（1 項部分略過：x）`、退出码 0。这是预期的，
-不是失败，但略过的小项等于没有检查。例如 `PATH` 上没有 `python3` 时，`x` 步骤报告 13 行、
-6486 项检查通过。选项（`--only`、`--skip`、`--list` 等）、状态与最后一行的各种形式见
+不是失败，但略过的小项等于没有检查。选项（`--only`、`--skip`、`--list` 等）、状态与最后一行的各种形式见
 [`llm/scripts/README.md`](../../projects/llm/scripts/README.md)。
 
 每次向 `projects/` 提交之前，用 gcc 和 clang 各跑一次。
@@ -99,9 +98,17 @@ sh projects/llm/scripts/check_host.sh --cc clang
 构建不编译任何实验文件。离线检查机械地守住这一点：`api` 锁住头文件，`selftest`
 把稳定引擎与基准比对，`b1` 检查所有使用方只调用转接层提供的 24 个 `ku*` 函数。
 实验层有自己带版本号的头文件、自己的工具 `llm_x`、自己的测试，以及自己的核心
-模块 **`ops_x`**：8 个核心，每个是一个 `kuda/experimental/ops/x_<名称>.cu`。
-模拟器执行它们的 C 对应版本（同一份 `.cu` 当作 C 编译）；在显卡上 `ops_x.cubin` 与 `ops.cubin` 分开载入。这些核心是
-参考级的：正确、简单、没有调优。
+模块 **`ops_x`**：12 个核心，每个是一个 `kuda/experimental/ops/x_<名称>.cu`。
+模拟器执行它们的 C 对应版本（同一份 `.cu` 当作 C 编译）；在显卡上 `ops_x.cubin` 与 `ops.cubin` 分开载入。其中 8 个是
+参考级的：正确、简单、没有调优。另外 4 个（`x_q4k_mv`、`x_q6k_mv`、`x_attn_split`、`x_argmax`）是为 sm_120 写的，
+在下面的扩展引擎里替换稳定核心。它们的 GPU 本体在主机上由 SIMT 模拟器（`kuda/experimental/emu/`）执行，
+和照文档顺序写的参考实现逐位比较，并报告数据竞争与越界访问。
+
+**给 `llm` 与 `llm_server` 的扩展引擎。** 构建时设 `LLM_ENGINE=ext`，两个程序就链接未修改的 `llm.c` 加上一层发射挂钩；
+默认的 `LLM_ENGINE=stable` 和以前的构建完全相同。扩展引擎用更快的函数取样，返回的 token 和稳定版逐位相同。
+运行时再设 `LLM_X5090=1`，会打开给这张卡的发射配置和上面 4 个核心；其中 3 个的舍入和稳定核心不同，差距在测试的界限之内。
+`x` 步骤用自我测试、token 生成与服务器比较这两个引擎。在卡上的试验顺序见
+[`README_5090.md`](../../projects/kuda/backends/cuda_driver_b1/README_5090.md) 的步骤 6。
 
 三个算法（代码在 `llm/experimental/speed/`）：
 
@@ -180,7 +187,7 @@ python3 -B llm/experimental/formula/py/fnetpy.py check llm/build/fnet_demo/small
 `src/*.c`、`tests/test_*.c`，以及可有可无的工具 `bin/<工具>.c`；不用改任何清单就会被找到。
 `build.sh sim` 把每个工具建成 `llm/build/x_sim/<工具>`（`fnetc` 就是这样建出来的）。每个测试
 拿到三个环境变量：`X_MOD_BIN`（建好的工具）、`X_MOD_SRC`（这棵树的 `llm/experimental`，只读）
-和 `X_TEST_CC`（C 编译器）。`x` 步骤的总表每个测试一行（当前的树上 12 行，其中 `test_ceql`
+和 `X_TEST_CC`（C 编译器）。`x` 步骤的总表每个测试一行（当前的树上 24 行，其中 `test_ceql`
 85 项检查、`test_formula` 346 项）。另外还可能出现三种行：没建好的工具是失败的 `tool:<名称>`；
 有源码或工具却没有测试的模块是略过的 `mod:<名称>`；测试因为主机缺少条件而略过小项时，是略过的
 `test_<名称>_skips`。略过的那些行印在这一行下面，最多 10 行。有一行略过时结果是
