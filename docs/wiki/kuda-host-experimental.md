@@ -72,7 +72,7 @@ GPU and no CUDA Toolkit. It runs seven steps in order:
 
 | Step | What it checks | Script |
 |---|---|---|
-| `b1` | Route B1 shim self-check against the mock driver (53 items with `system/`, 47 without) | `kuda/backends/cuda_driver_b1/tests/run_selfcheck.sh` |
+| `b1` | Route B1 shim self-check against the mock driver (61 items with `system/`, 55 without) | `kuda/backends/cuda_driver_b1/tests/run_selfcheck.sh` |
 | `selftest` | stable engine's `llm --selftest` on the CPU simulator, run twice and compared with two recorded baselines: descriptor mode (the simulator's own kernel table, `LLM_SIM_OPS=1`; 1582 checks) and fill mode (the shipped `kuda/cubin` image; 1551 checks) | `llm/scripts/host/selftest_sim.sh` |
 | `simimg` | host loader that lets the simulator load a cubin/fatbin image | `kuda/backends/sim_host/tests/run.sh` |
 | `api` | API lock: the stable headers `kuda.h`, `kuda_sim.h`, `llm.h`, `gguf.h`, `tok.h` may only gain items | `llm/scripts/host/api_lock.sh` |
@@ -91,8 +91,8 @@ sh projects/llm/scripts/check_host.sh --cc clang
 
 After the merge of upstream `f79e78c` the `selftest` step runs the full
 upstream self-test twice, so a full run takes well over ten minutes: the last
-gcc run of the current tree took 2670 s on a busy 4-CPU host (`rust` 1059 s,
-`x` 915 s, `selftest` 482 s, `b1` 169 s, the rest about 40 s). Logs go to `projects/llm/build/check_host/`
+gcc run of the current tree took 1445 s on a busy 4-CPU host (`rust` 558 s,
+`x` 411 s, `selftest` 318 s, `b1` 121 s, the rest about 40 s). Logs go to `projects/llm/build/check_host/`
 (change with `CHECK_HOST_OUT=<dir>`). The last line must be
 `結果：全部通過` ("all passed") and the exit code 0; exit 1 means a step
 failed, 2 a usage error. Without `system/` the `selftest` step, some `b1`
@@ -102,7 +102,7 @@ headers) are reported as skipped (not as failures); the last line is then
 check checked nothing. On the current tree both compilers give
 `結果：全部通過` (run in a copy of `projects/`; running from the main repository
 root as shown was last checked before the upstream merge); the `x` step reports
-`28 項，檢查通過 8203、失敗 0` (28 rows, 8203 passing checks).
+`28 項，檢查通過 8212、失敗 0` (28 rows, 8212 passing checks).
 Some sub-checks of the `formula` module (section 3) need things a host may
 lack, such as `python3` 3.8 or later with numpy, a C++ compiler, or a clang
 that can emit AArch64 assembly. On a host without one of them that sub-check is

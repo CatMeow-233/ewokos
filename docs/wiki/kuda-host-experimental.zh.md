@@ -58,7 +58,7 @@ CUDA Toolkit。它依序执行七个步骤：
 
 | 步骤 | 检查什么 | 脚本 |
 |---|---|---|
-| `b1` | 路线 B1 转接层对假驱动的自检（有 `system/` 时 53 项，没有时 47 项） | `kuda/backends/cuda_driver_b1/tests/run_selfcheck.sh` |
+| `b1` | 路线 B1 转接层对假驱动的自检（有 `system/` 时 61 项，没有时 55 项） | `kuda/backends/cuda_driver_b1/tests/run_selfcheck.sh` |
 | `selftest` | 稳定版引擎在 CPU 模拟器上的 `llm --selftest`，跑两次，分别与两份基准比对：描述表模式（模拟器自己的核心表，`LLM_SIM_OPS=1`；1582 项）与补齐模式（读提交的 `kuda/cubin` 映像；1551 项） | `llm/scripts/host/selftest_sim.sh` |
 | `simimg` | 让模拟器能载入 cubin/fatbin 核心映像的主机端载入层 | `kuda/backends/sim_host/tests/run.sh` |
 | `api` | API 锁：稳定头文件 `kuda.h`、`kuda_sim.h`、`llm.h`、`gguf.h`、`tok.h` 只能新增 | `llm/scripts/host/api_lock.sh` |
@@ -74,14 +74,14 @@ sh projects/llm/scripts/check_host.sh
 sh projects/llm/scripts/check_host.sh --cc clang
 ```
 
-合并上游 `f79e78c` 之后，`selftest` 要把上游完整的自我测试跑两次，所以完整跑一次要十几分钟以上：在一台很忙的 4 核主机上，用 gcc 跑一次目前的树是 2670 秒
-（`rust` 1059 秒、`x` 915 秒、`selftest` 482 秒、`b1` 169 秒，其余约 40 秒）。日志在 `projects/llm/build/check_host/`
+合并上游 `f79e78c` 之后，`selftest` 要把上游完整的自我测试跑两次，所以完整跑一次要十几分钟以上：在一台很忙的 4 核主机上，用 gcc 跑一次目前的树是 1445 秒
+（`rust` 558 秒、`x` 411 秒、`selftest` 318 秒、`b1` 121 秒，其余约 40 秒）。日志在 `projects/llm/build/check_host/`
 （用 `CHECK_HOST_OUT=<目录>` 改）。最后一行必须是 `結果：全部通過`、退出码 0；
 退出码 1 表示有步骤失败，2 表示用法错误。没有 `system/` 目录时，`selftest`
 步骤、`b1` 的部分小项和 `x` 的三行（稳定版 CLI 现在需要 `system/` 的头文件）列为“略过”（不算失败）；这时最后一行是
 `結果：通過（1 項略過；2 項部分略過：b1 x）`、退出码 0，而略过的检查等于没有检查。
 在当前的树上，两种编译器都是 `結果：全部通過`（在 `projects/` 的副本里跑的；按上面那样从主仓库根目录执行，最后一次检查是在合并上游之前）；
-`x` 步骤报告 `28 項，檢查通過 8203、失敗 0`（28 行、8203 项检查通过）。
+`x` 步骤报告 `28 項，檢查通過 8212、失敗 0`（28 行、8212 项检查通过）。
 `formula` 模块（第 3 节）有些小项需要主机上不一定有的东西，例如 3.8 以上带 numpy 的
 `python3`、C++ 编译器、能生成 AArch64 汇编的 clang。主机缺少其中一样时，那个小项被略过，
 `x` 步骤列为部分略过，最后一行是 `結果：通過（1 項部分略過：x）`、退出码 0。这是预期的，
