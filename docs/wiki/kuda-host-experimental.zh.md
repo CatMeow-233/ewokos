@@ -45,7 +45,7 @@ CUDA driver API 实现：构建时用 `kuda/backends/cuda_driver_b1/`（`kuda_cu
 
 **现状：** 代码已写完，在主机上只对**假驱动**
 （`kuda/backends/cuda_driver_b1/tests/mock_cuda/`）运行过。用 NVIDIA 的 `nvcc` 13.5.79，
-56 个稳定核心文件与 18 个实验核心文件都能编成 sm_120，转接层对真的 `cuda.h` 编译没有警告；
+56 个稳定核心文件与 20 个实验核心文件都能编成 sm_120，转接层对真的 `cuda.h` 编译没有警告；
 树里不放 sm_120 的 cubin，也还没有在显卡上运行过。sm_120 没有原生的 4 位矩阵指令：Q4_K 核心用的那一条
 由 `ptxas` 改成子程序模拟，所以会比按 Orin 推算的慢。构建时设 `KUDA_CUDA_IMPL=rust` 改用 Rust 版转接层，
 它可以把一个 token 的发射合并成少数几次 CUDA graph 发射（可选；见第 3 节）。上机顺序、退出码与第一次上机的检查清单见
@@ -74,14 +74,14 @@ sh projects/llm/scripts/check_host.sh
 sh projects/llm/scripts/check_host.sh --cc clang
 ```
 
-合并上游 `f79e78c` 之后，`selftest` 要把上游完整的自我测试跑两次，所以完整跑一次要十几分钟以上：在一台很忙的 4 核主机上，用 gcc 跑一次目前的树是 1445 秒
-（`rust` 558 秒、`x` 411 秒、`selftest` 318 秒、`b1` 121 秒，其余约 40 秒）。日志在 `projects/llm/build/check_host/`
+合并上游 `f79e78c` 之后，`selftest` 要把上游完整的自我测试跑两次，所以完整跑一次要十几分钟以上：在一台很忙的 4 核主机上，用 gcc 跑一次目前的树是 1477 秒
+（`rust` 611 秒、`x` 446 秒、`selftest` 287 秒、`b1` 105 秒，其余约 30 秒）。日志在 `projects/llm/build/check_host/`
 （用 `CHECK_HOST_OUT=<目录>` 改）。最后一行必须是 `結果：全部通過`、退出码 0；
 退出码 1 表示有步骤失败，2 表示用法错误。没有 `system/` 目录时，`selftest`
 步骤、`b1` 的部分小项和 `x` 的三行（稳定版 CLI 现在需要 `system/` 的头文件）列为“略过”（不算失败）；这时最后一行是
 `結果：通過（1 項略過；2 項部分略過：b1 x）`、退出码 0，而略过的检查等于没有检查。
 在当前的树上，两种编译器都是 `結果：全部通過`（在 `projects/` 的副本里跑的；按上面那样从主仓库根目录执行，最后一次检查是在合并上游之前）；
-`x` 步骤报告 `28 項，檢查通過 8212、失敗 0`（28 行、8212 项检查通过）。
+`x` 步骤报告 `29 項，檢查通過 13227、失敗 0`（29 行、13227 项检查通过）。
 `formula` 模块（第 3 节）有些小项需要主机上不一定有的东西，例如 3.8 以上带 numpy 的
 `python3`、C++ 编译器、能生成 AArch64 汇编的 clang。主机缺少其中一样时，那个小项被略过，
 `x` 步骤列为部分略过，最后一行是 `結果：通過（1 項部分略過：x）`、退出码 0。这是预期的，
@@ -98,12 +98,13 @@ sh projects/llm/scripts/check_host.sh --cc clang
 构建不编译任何实验文件。离线检查机械地守住这一点：`api` 锁住头文件，`selftest`
 把稳定引擎与基准比对，`b1` 检查所有使用方只调用转接层提供的 24 个 `ku*` 函数。
 实验层有自己带版本号的头文件、自己的工具 `llm_x`、自己的测试，以及自己的核心
-模块 **`ops_x`**：18 个核心，每个是一个 `kuda/experimental/ops/x_<名称>.cu`。
+模块 **`ops_x`**：20 个核心，每个是一个 `kuda/experimental/ops/x_<名称>.cu`。
 模拟器执行它们的 C 对应版本（同一份 `.cu` 当作 C 编译）；在显卡上 `ops_x.cubin` 与 `ops.cubin` 分开载入。其中 8 个是
 参考级的：正确、简单、没有调优。4 个（`x_q4k_mv`、`x_q6k_mv`、`x_attn_split`、`x_argmax`）是为 sm_120 写的，
-在下面的扩展引擎里替换稳定核心。3 个（`x_gemm_*_tile`）是参考 GEMM 的分块版，结果逐位相同，`llm_x` 在 `LLMX_DEV_TILED=1` 时使用。
+在下面的扩展引擎里替换稳定核心。3 个（`x_gemm_*_tile`）是参考 GEMM 的分块版，结果逐位相同，`llm_x` 在 `LLMX_DEV_TILED=1` 时使用；
+另有 2 个（`x_ce_p1_tile`、`x_lse_fold`）在 `LLMX_DEV_FUSED_P1=1` 时把分块交叉熵的第一遍合成一次发射。
 最后 3 个（`x_xquant`、`x_q4k_gemm`、`x_q6k_gemm`）一次乘最多 128 列提示词，扩展引擎在 `LLM_EXT_X_GEMM=1` 时使用
-（默认关，`LLM_X5090=1` 也不会打开）。这 10 个核心的 GPU 本体在主机上由 SIMT 模拟器（`kuda/experimental/emu/`）执行，
+（默认关，`LLM_X5090=1` 也不会打开）。这 12 个核心的 GPU 本体在主机上由 SIMT 模拟器（`kuda/experimental/emu/`）执行，
 和照文档顺序写的参考实现逐位比较，并报告数据竞争与越界访问。
 
 **给 `llm` 与 `llm_server` 的扩展引擎。** 构建时设 `LLM_ENGINE=ext`，两个程序就链接未修改的 `llm.c` 加上一层发射挂钩；

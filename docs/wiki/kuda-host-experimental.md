@@ -55,7 +55,7 @@ reports kernel faults as 719 is not verified on the card.
 
 **Status:** the code is written and executed on the host only against a **mock
 driver** (`kuda/backends/cuda_driver_b1/tests/mock_cuda/`). With NVIDIA's
-`nvcc` 13.5.79 all 56 stable kernel files and the 18 experimental ones compile
+`nvcc` 13.5.79 all 56 stable kernel files and the 20 experimental ones compile
 for sm_120, and the shim compiles without warnings against the real `cuda.h`;
 no cubin for sm_120 is kept in the tree, and nothing has run on a card yet.
 sm_120 has no native 4-bit matrix instruction: `ptxas` emulates the one the
@@ -91,8 +91,8 @@ sh projects/llm/scripts/check_host.sh --cc clang
 
 After the merge of upstream `f79e78c` the `selftest` step runs the full
 upstream self-test twice, so a full run takes well over ten minutes: the last
-gcc run of the current tree took 1445 s on a busy 4-CPU host (`rust` 558 s,
-`x` 411 s, `selftest` 318 s, `b1` 121 s, the rest about 40 s). Logs go to `projects/llm/build/check_host/`
+gcc run of the current tree took 1477 s on a busy 4-CPU host (`rust` 611 s,
+`x` 446 s, `selftest` 287 s, `b1` 105 s, the rest about 30 s). Logs go to `projects/llm/build/check_host/`
 (change with `CHECK_HOST_OUT=<dir>`). The last line must be
 `結果：全部通過` ("all passed") and the exit code 0; exit 1 means a step
 failed, 2 a usage error. Without `system/` the `selftest` step, some `b1`
@@ -102,7 +102,7 @@ headers) are reported as skipped (not as failures); the last line is then
 check checked nothing. On the current tree both compilers give
 `結果：全部通過` (run in a copy of `projects/`; running from the main repository
 root as shown was last checked before the upstream merge); the `x` step reports
-`28 項，檢查通過 8212、失敗 0` (28 rows, 8212 passing checks).
+`29 項，檢查通過 13227、失敗 0` (29 rows, 13227 passing checks).
 Some sub-checks of the `formula` module (section 3) need things a host may
 lack, such as `python3` 3.8 or later with numpy, a C++ compiler, or a clang
 that can emit AArch64 assembly. On a host without one of them that sub-check is
@@ -125,17 +125,18 @@ enforces this mechanically: `api` locks the headers, `selftest` compares the
 stable engine with its baselines, `b1` checks that every user calls only the
 24 `ku*` functions the shim provides. The experimental tier has its own
 versioned headers, its own tool `llm_x`, its own tests, and its own kernel
-module **`ops_x`**: 18 kernels, one per `kuda/experimental/ops/x_<name>.cu`.
+module **`ops_x`**: 20 kernels, one per `kuda/experimental/ops/x_<name>.cu`.
 The simulator runs their C twins (the same `.cu` compiled as C); on the card
 `ops_x.cubin` is loaded separately from `ops.cubin`. Eight kernels are
 reference grade: correct and simple, not tuned. Four (`x_q4k_mv`, `x_q6k_mv`,
 `x_attn_split`, `x_argmax`) are written for sm_120 as replacements of stable
 kernels in the extended engine below. Three (`x_gemm_*_tile`) are tiled
 versions of the reference GEMMs with the same bits, used by `llm_x` with
-`LLMX_DEV_TILED=1`. The last three (`x_xquant`, `x_q4k_gemm`, `x_q6k_gemm`)
+`LLMX_DEV_TILED=1`; two more (`x_ce_p1_tile`, `x_lse_fold`) fuse the first pass
+of the chunked cross-entropy with `LLMX_DEV_FUSED_P1=1`. The last three (`x_xquant`, `x_q4k_gemm`, `x_q6k_gemm`)
 multiply up to 128 prompt columns at once in the extended engine with
 `LLM_EXT_X_GEMM=1` (off by default, also with `LLM_X5090=1`). The GPU bodies of
-these ten run on the host in a SIMT emulator (`kuda/experimental/emu/`), which compares them bit for
+these twelve run on the host in a SIMT emulator (`kuda/experimental/emu/`), which compares them bit for
 bit with a written-out reference and reports races and out-of-bounds accesses.
 
 **The extended engine for `llm` and `llm_server`.** Building with
