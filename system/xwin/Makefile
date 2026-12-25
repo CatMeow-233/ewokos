@@ -17,9 +17,10 @@ $(DIRS): mkdirs
 # (installed into rootfs by the projs phase); reach into its source tree here
 # so the fallback stays a copy of opencde. The xwm side has no "default":
 # every WM installs its own pack under usr/x/xwm/<name> via theme_install.
+X_THEME_DIR ?= ../../projects/usr/x/themes
 theme_default: $(DIRS)
 	@mkdir -p ${TARGET_DIR}/usr/x/themes/default
-	@cp -Rp ../../projects/usr/x/themes/opencde/. ${TARGET_DIR}/usr/x/themes/default/
+	@cp -Rp "$(X_THEME_DIR)/opencde/." ${TARGET_DIR}/usr/x/themes/default/
 
 .PHONY: all mkdirs clean theme_default $(DIRS)
 
